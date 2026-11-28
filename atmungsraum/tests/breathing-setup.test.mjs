@@ -285,6 +285,29 @@ test('native terminal reasons get plain wording while retaining the exact failur
   assert.equal(view.actions.continue, false);
 });
 
+test('range failures explain the direction and include the measured fit span when available', () => {
+  const { gateway } = fixture();
+  for (const [failure, span, expected] of [
+    ['fit_range_too_small', 12000, /zu klein.*0,012.*0,020/],
+    ['fit_range_too_large', 610000, /zu groß.*0,610.*0,500/],
+    ['fit_axis_unresolved', null, /Keine eindeutige/],
+    ['insufficient_range', null, /außerhalb des nutzbaren Bereichs/],
+  ]) {
+    const fit_range = span === null ? undefined : { span_ppm: span, min_ppm: 20000, max_ppm: 500000 };
+    const view = new BreathingSetup().update(gateway,
+      state(snapshot(native({ calibration: 'failed', failure, fit_range }))), true);
+    assert.match(view.failureLabel, expected);
+    assert.equal(view.actions.continue, false);
+    assert.equal(view.actions.calibrate, true);
+  }
+  const invalid = new BreathingSetup().update(gateway, state(snapshot(native({
+    calibration: 'failed', failure: 'fit_range_too_small',
+    fit_range: { span_ppm: 610000, min_ppm: 20000, max_ppm: 500000 },
+  }))), true);
+  assert.match(invalid.failureLabel, /zu klein/);
+  assert.doesNotMatch(invalid.failureLabel, /Messspanne/);
+});
+
 test('preserves participant freshness, owner, idle-run and pending action gates', () => {
   const ready = snapshot(native({ input: 'polar-tilt', ready: true, calibration: 'ready', attempt: 1 }));
   for (const [status, flags, participantReady, gatewayPatch] of [

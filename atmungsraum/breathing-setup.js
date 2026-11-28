@@ -49,7 +49,10 @@ const qualityWarnings = {
 };
 const failureLabels = {
   insufficient_coverage: 'Zu wenige nutzbare Atembewegungen wurden erfasst',
-  insufficient_range: 'Die Atembewegung war für die Einrichtung zu klein',
+  insufficient_range: 'Die Atembewegung lag außerhalb des nutzbaren Bereichs',
+  fit_axis_unresolved: 'Keine eindeutige Atembewegung im Takt erkannt. Bleib ruhig und folge den zwei Atemzyklen',
+  fit_range_too_small: 'Die gemessene Atembewegung war zu klein. Prüfe den Gurtsitz und atme im Takt etwas deutlicher',
+  fit_range_too_large: 'Die gemessene Bewegung war zu groß. Halte den Oberkörper ruhig und folge dem Atemtakt',
   poor_guided_motion: 'Die Bewegung passte noch nicht zuverlässig zum Atemtakt',
   excessive_motion: 'Zu viel Bewegung',
   invalid_sample: 'Zu viele Messdaten waren nicht nutzbar',
@@ -63,6 +66,20 @@ const failureLabels = {
   clock_stalled: 'Die Atemschleife lief nicht weiter',
   frame_overflow: 'Die Zeitzuordnung der Atemschleife war nicht mehr nutzbar',
 };
+const fitSpan = new Intl.NumberFormat('de-DE', { minimumFractionDigits: 3, maximumFractionDigits: 6 });
+function calibrationFailureLabel(setup) {
+  const label = failureLabels[setup.failure] ?? setup.failure;
+  const range = setup.fit_range;
+  if (!range || !['span_ppm', 'min_ppm', 'max_ppm'].every(key => nonnegative(range[key]))
+    || range.min_ppm === 0 || range.min_ppm >= range.max_ppm || range.max_ppm > 2000000
+    || range.span_ppm > 2000000) return label;
+  const small = setup.failure === 'fit_range_too_small' && range.span_ppm < range.min_ppm;
+  const large = setup.failure === 'fit_range_too_large' && range.span_ppm > range.max_ppm;
+  if (!small && !large) return label;
+  const span = fitSpan.format(range.span_ppm / 1000000);
+  const limit = fitSpan.format((small ? range.min_ppm : range.max_ppm) / 1000000);
+  return `${label}. Normierte Messspanne ${span} · ${small ? 'Minimum' : 'Maximum'} ${limit}`;
+}
 const validQuality = quality => quality && !Array.isArray(quality) && Object.keys(quality).length === 7
   && ['accepted', 'masked', 'motion', 'timing', 'invalid'].every(key => nonnegative(quality[key]) && quality[key] <= 800)
   && typeof quality.usable_fraction === 'number'
@@ -260,7 +277,7 @@ export class BreathingSetup {
       inputVolume: typeof setup?.input_volume01 === 'number' ? setup.input_volume01 : null,
       renderer: setup?.renderer ?? null,
       failure: showPolarCalibration && setup?.calibration === 'failed' ? setup.failure : '',
-      failureLabel: showPolarCalibration && setup?.calibration === 'failed' ? failureLabels[setup.failure] ?? setup.failure : '',
+      failureLabel: showPolarCalibration && setup?.calibration === 'failed' ? calibrationFailureLabel(setup) : '',
       qualityWarning: showPolarCalibration && setup?.calibration === 'collecting' ? qualityWarnings[setup.quality?.warning ?? ''] : '',
       progress: setup?.target_frames ? { value: 2 * setup.completed_frames / setup.target_frames, max: 2 } : { value: 0, max: 2 },
       acceptance: setup ? `${gateway.owner.device}/${gateway.owner.epoch}/${gateway.owner.native_epoch}/${setup.g}/${setup.attempt}/${setup.input}/${status.y?.s ?? ''}/${status.y?.g ?? ''}/${status.y?.x ?? ''}` : '',
