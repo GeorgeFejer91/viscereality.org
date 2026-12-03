@@ -1,5 +1,21 @@
 # Project
 
+### Developer 47 continuity — 2026-12-03
+
+- [x] Verify the signed [Developer 47 APK](../quest/apks/README.md#developer-47-authored-round-continuity--2026-12-03)
+  on Quest 2. Bias-off Polar Volume completed the full 15:19 Hauptstudie.
+  The native update check granted preparation again after saving. The same
+  app process accepted a fresh Volume fit and started a new Probe recording
+  from the paired Pixel without manual update recovery.
+- [x] Cover the separate-outro reservation release on durable completion and
+  preserve the native update and audio ownership checks in host fixtures.
+  The Pixel calibration display includes specific failure messages and the
+  measured motion span and limit when the headset reports them.
+- [x] Confirm Developer 47 active on Meta for Quest 2 as build
+  `1523186590880352`, with both security scans passed. The lab hardware
+  evidence used the signed APK installed over Wi-Fi ADB.
+- [ ] Confirm the exact Pages deployment and the paired Pixel refresh.
+
 ### Speech loudness mastering — 2026-11-20
 
 - [x] Level all 103 tracked spoken WAV/MP3 files (67 distinct recordings) to

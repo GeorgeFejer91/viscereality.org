@@ -1,0 +1,2237 @@
+diff --git a/apps/native-renderer-android/native/src/experiment_breathing_setup.rs b/apps/native-renderer-android/native/src/experiment_breathing_setup.rs
+index 905fc830f9392074704296e1903a51ab4a7276bf..2cec282a331be7db336ddc28ab90310a9dacb33c 100644
+--- a/apps/native-renderer-android/native/src/experiment_breathing_setup.rs
++++ b/apps/native-renderer-android/native/src/experiment_breathing_setup.rs
+@@ -28,6 +28,10 @@
+
+ use std::collections::VecDeque;
+
++pub(crate) const MIN_FIT_SPAN_PPM: u32 = 20_000;
++pub(crate) const MAX_FIT_SPAN_PPM: u32 = 500_000;
++const PPM_PER_UNIT: f64 = 1_000_000.0;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub(crate) enum SetupPhase {
+     Inhale,
+@@ -61,7 +65,9 @@ pub(crate) enum SetupFailure {
+     InvalidSample,
+     ExcessiveMotion,
+     InsufficientCoverage,
+-    InsufficientRange,
++    FitAxisUnresolved,
++    FitRangeTooSmall(u32),
++    FitRangeTooLarge(u32),
+     ClockStalled,
+     InvalidSource,
+     FrameOverflow,
+@@ -83,13 +89,22 @@ impl SetupFailure {
+             Self::InvalidSample => "invalid_sample",
+             Self::ExcessiveMotion => "excessive_motion",
+             Self::InsufficientCoverage => "insufficient_coverage",
+-            Self::InsufficientRange => "insufficient_range",
++            Self::FitAxisUnresolved => "fit_axis_unresolved",
++            Self::FitRangeTooSmall(_) => "fit_range_too_small",
++            Self::FitRangeTooLarge(_) => "fit_range_too_large",
+             Self::ClockStalled => "clock_stalled",
+             Self::InvalidSource => "invalid_source",
+             Self::FrameOverflow => "frame_overflow",
+             Self::AudioPaused => "audio_paused",
+         }
+     }
++
++    pub(crate) fn measured_fit_span_ppm(self) -> Option<u32> {
++        match self {
++            Self::FitRangeTooSmall(span) | Self::FitRangeTooLarge(span) => Some(span),
++            _ => None,
++        }
++    }
+ }
+
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -792,9 +807,11 @@ impl BreathingSetup {
+
+     /// Forget all timed observations while keeping an already fitted axis.
+     /// The caller must prove the original physical source and composition.
+-    pub(crate) fn reanchor_unchanged_polar_source(&mut self) -> bool {
++    pub(crate) fn reanchor_unchanged_polar_source(&mut self, authored_round_active: bool) -> bool {
++        let admitted_round = self.experiment == ExperimentState::Running
++            || (authored_round_active && self.experiment == ExperimentState::Preparation);
+         if !self.input.personalized()
+-            || self.experiment != ExperimentState::Running
++            || !admitted_round
+             || self.calibration != CalibrationState::Succeeded
+             || !self.model.as_ref().is_some_and(|model| self.source_owner == Some(model.source_owner))
+         {
+@@ -1518,8 +1535,8 @@ impl BreathingSetup {
+             }
+         }
+         let norm = dot(covariance, covariance).sqrt();
+-        if norm < 1.0e-8 {
+-            return Err(SetupFailure::InsufficientRange);
++        if !norm.is_finite() || norm < 1.0e-8 {
++            return Err(SetupFailure::FitAxisUnresolved);
+         }
+         let axis = covariance.map(|v| v / norm);
+         let mut projections: Vec<f64> = self
+@@ -1531,12 +1548,18 @@ impl BreathingSetup {
+         let low = projections[projections.len() / 10];
+         let high = projections[projections.len() * 9 / 10];
+         let range = high - low;
++        if !range.is_finite() {
++            return Err(SetupFailure::FitAxisUnresolved);
++        }
+         // Existing engineering usable-signal/gain bounds, not compliance:
+         // 0.02 (~1.15 degrees) limits amplification of a very small signal;
+         // 0.50 (~29 degrees) limits posture-scale spans. The lower bound can
+         // exclude smaller real motion; neither bound is wearer-validated.
+-        if !(0.02..=0.50).contains(&range) {
+-            return Err(SetupFailure::InsufficientRange);
++        if range < f64::from(MIN_FIT_SPAN_PPM) / PPM_PER_UNIT {
++            return Err(SetupFailure::FitRangeTooSmall((range * PPM_PER_UNIT).round() as u32));
++        }
++        if range > f64::from(MAX_FIT_SPAN_PPM) / PPM_PER_UNIT {
++            return Err(SetupFailure::FitRangeTooLarge((range * PPM_PER_UNIT).round() as u32));
+         }
+
+         Ok(TiltModel {
+diff --git a/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime.rs b/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime.rs
+index f066b4e3e944b880f54414eea215144e39124392..3a0b7a296d5bac177b62273c5fff89f3cd255692 100644
+--- a/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime.rs
++++ b/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime.rs
+@@ -1,7 +1,7 @@
+ //! Explicit product adapter for the audio-frame-owned breathing setup.
+ use crate::experiment_breathing_setup::{
+     BreathingSetup, CalibrationState, ExperimentState, LoopSchedule, SetupInput, SetupStatus,
+-    PERSONAL_TILT_PHASE_SCALE,
++    MAX_FIT_SPAN_PPM, MIN_FIT_SPAN_PPM, PERSONAL_TILT_PHASE_SCALE,
+ };
+ #[cfg(not(feature = "showcase"))]
+ use crate::{
+@@ -152,6 +152,7 @@ struct Runtime {
+     raw_play_started_ns: Option<u64>,
+     park_after: Option<(u64, u64)>,
+     last_admitted_frame: Option<u64>,
++    authored_round_active: bool,
+     source_binding: Option<(u64, u64)>,
+     projection_source_token: Option<u64>,
+     source_reference: u64,
+@@ -761,6 +762,7 @@ impl Runtime {
+             raw_play_started_ns: None,
+             park_after: None,
+             last_admitted_frame: None,
++            authored_round_active: false,
+             source_binding: None,
+             projection_source_token: None,
+             source_reference: 0,
+@@ -976,7 +978,8 @@ impl Runtime {
+                 self.raw_play_started_ns = None;
+                 let known_same_source = self.projection_source_token.is_some()
+                     && self.projection_source_token == projection.source_token;
+-                let retain_model = known_same_source && self.core.reanchor_unchanged_polar_source();
++                let retain_model = known_same_source
++                    && self.core.reanchor_unchanged_polar_source(self.authored_round_active);
+                 if !retain_model {
+                     self.retire_driver_phase();
+                     self.source_reference = self.source_reference.checked_add(1).unwrap_or(0);
+@@ -1196,6 +1199,9 @@ impl Runtime {
+             "calibration_input":s.calibration_input.as_str(),
+             "calibration":if s.calibration==CalibrationState::Succeeded {"ready"} else {s.calibration.as_str()},
+             "failure":if self.controller_lost {"controller_stale"} else {s.failure.map_or("",|f|f.as_str())},
++            "fit_range":s.failure.and_then(|failure| failure.measured_fit_span_ppm()).map(|span| json!({
++                "span_ppm":span, "min_ppm":MIN_FIT_SPAN_PPM, "max_ppm":MAX_FIT_SPAN_PPM
++            })),
+             "ready":self.ready(s,now),"playing":s.playing,"input_phase":self.input_phase(now),"input_volume01":self.input_volume(now),"experiment_elapsed_ms":s.experiment_completed_frames*1000/44100,
+             "main_start_frame":s.experiment_start_frame,"main_started":!self.controller_lost && matches!(s.experiment,ExperimentState::Running|ExperimentState::Finished),"maximum_bias_percent":0});
+         #[cfg(not(feature = "showcase"))]
+@@ -1221,6 +1227,7 @@ impl Runtime {
+         self.core.reset_preparation();
+         self.started = false;
+         self.last_admitted_frame = None;
++        self.authored_round_active = false;
+         self.recovery = None;
+         self.controller_generation = None;
+         self.controller_seen_ns = None;
+@@ -2064,6 +2071,15 @@ fn command_json_with_java_clock(text: &str, now: u64, _java_now: u64) -> Value {
+     result
+ }
+
++/// Authored playback does not start the shared-loop experiment. Its durable
++/// OfficialStart and terminal effect delimit the same-source reanchor window.
++pub(crate) fn set_authored_round_active(active: bool) {
++    let mut guard = state().lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(runtime) = guard.as_mut() {
++        runtime.authored_round_active = active;
++    }
++}
++
+ /// The writer has actually finalized successfully. Serialize invalidation with setup effects;
+ /// a pending or active calibration can only be retired here after that terminal outcome.
+ pub(crate) fn retire_after_terminal() {
+@@ -2180,6 +2196,11 @@ pub(crate) fn observe_renderer_radius(
+     let Some(lineage) = lineage else {
+         return;
+     };
++    #[cfg(not(feature = "showcase"))]
++    let authored_cue = crate::experiment_session_runtime::current_authored_radius_cue(observed_ns)
++        .map(|progress| (progress, observed_ns));
++    #[cfg(feature = "showcase")]
++    let authored_cue = None;
+     let Ok(mut guard) = state().try_lock() else {
+         return;
+     };
+@@ -2212,7 +2233,7 @@ pub(crate) fn observe_renderer_radius(
+             })
+             .map(|(_, _, at, _)| (s.automatic_volume, at))
+     } else {
+-        None
++        authored_cue
+     };
+     r.renderer_radius = Some(RendererRadius {
+         lineage,
+diff --git a/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime_tests.rs b/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime_tests.rs
+index 50983fd1fabc9e4f89e669cc931ee1da8f5c23d0..5d43b1bce863b2e7c8445a384f8cc9168c645302 100644
+--- a/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime_tests.rs
++++ b/apps/native-renderer-android/native/src/experiment_breathing_setup_runtime_tests.rs
+@@ -3272,8 +3272,13 @@ fn paused_personal_model_only_revalidates_the_same_proven_polar_transport() {
+     let _binding = crate::breath_composition_runtime::scoped_test_binding::install_polar();
+     let binding = crate::polar_input_health::source_binding();
+     let original = SetupSensorTransport { source_token: 41, connection_generation: 9 };
+-    for (replacement, generation, same_source) in
+-        [(41, 9, true), (41, 11, true), (42, 11, false), (0, 11, false)]
++    for (authored_round, (replacement, generation, same_source)) in [false, true]
++        .into_iter()
++        .flat_map(|authored_round| {
++            [(41, 9, true), (41, 11, true), (42, 11, false), (0, 11, false)]
++                .into_iter()
++                .map(move |transport| (authored_round, transport))
++        })
+     {
+         let _ingress = scoped_packet_ingress::install();
+         let frame = |sequence, sensor_last_ns, receipt_ns| SensorFrame {
+@@ -3283,21 +3288,33 @@ fn paused_personal_model_only_revalidates_the_same_proven_polar_transport() {
+             let _ = observe_setup_sensor_frame_for_transport(binding, Some(original),
+                 frame(sequence, 100_000_000_000 + sequence * 200_000_000, 1_000_000_000 + sequence * 200_000_000));
+         }
+-        let (mut runtime, first_frame, first_at) = calibrated_inhale_runtime_with_binding(binding);
+-        assert_eq!(command(&mut runtime, 50, "begin-main", first_at)["accepted"], true);
++        let (mut runtime, first_frame, first_at) = if authored_round {
++            calibrated_inhale_runtime_for(binding, "polar-volume")
++        } else {
++            calibrated_inhale_runtime_with_binding(binding)
++        };
++        if !authored_round {
++            assert_eq!(command(&mut runtime, 50, "begin-main", first_at)["accepted"], true);
++        }
+         for tick in 1..=800 {
+             let at = first_at + tick * 20_000_000;
+             runtime.observe_clock(7, first_frame + tick * 882, at, true);
+             runtime.observe_host_aligned_acc(100_000_000_000 + at, at, vector(0.5));
+         }
+         let playback_frame = first_frame + 800 * 882;
+-        let pause_at = first_at + 16_020_000_000;
+-        runtime.observe_clock(7, playback_frame, pause_at, false);
+-        assert_eq!(runtime.core.snapshot(pause_at).experiment, ExperimentState::Running);
++        let playback_at = first_at + 16_000_000_000;
++        let pause_at = playback_at + 20_000_000;
++        let paused_clock_frame = |at| {
++            playback_frame + if authored_round { (at - playback_at) * 44_100 / 1_000_000_000 } else { 0 }
++        };
++        runtime.observe_clock(7, paused_clock_frame(pause_at), pause_at, authored_round);
++        assert_eq!(runtime.core.snapshot(pause_at).experiment,
++            if authored_round { ExperimentState::Preparation } else { ExperimentState::Running });
+         let model = |r: &Runtime| r.core.model().map(|m| (m.source_owner, m.generation, m.axis, m.low, m.high));
+         let original_model = model(&runtime).unwrap();
+         let frozen = runtime.core.snapshot(pause_at).experiment_completed_frames;
+         let _setup = test_support::install_runtime_for_usable_test(runtime);
++        set_authored_round_active(authored_round);
+         let next = SetupSensorTransport {
+             source_token: replacement,
+             connection_generation: generation,
+@@ -3306,6 +3323,11 @@ fn paused_personal_model_only_revalidates_the_same_proven_polar_transport() {
+         // First reconnect packet rewinds the PMD timestamp. The old anchor
+         // must not survive, even for the positively identified same strap.
+         let reconnect_at = pause_at + 6_000_000_000;
++        if authored_round {
++            for at in (pause_at + 200_000_000..=reconnect_at).step_by(200_000_000) {
++                observe_clock(7, paused_clock_frame(at), at, true);
++            }
++        }
+         let initial = observe_setup_sensor_frame_for_transport(binding, Some(next),
+             frame(5, 90_000_000_000, reconnect_at));
+         assert!(matches!(initial, Err(ClockFault::Warming | ClockFault::Retired)));
+@@ -3325,14 +3347,15 @@ fn paused_personal_model_only_revalidates_the_same_proven_polar_transport() {
+                 || current.phase != CommonBreathPhase::Unknown;
+             (model(current), current.projection_ready, cached_phase)
+         };
+-        assert_eq!(initial_setup.0, same_source.then_some(original_model), "only the proven original strap can retain its fit during re-anchoring");
++        assert_eq!(initial_setup.0, same_source.then_some(original_model),
++            "only the proven original strap can retain its fit during re-anchoring (authored round: {authored_round})");
+         assert!(!initial_setup.1);
+         assert!(!initial_setup.2, "the saved fit must not preserve previously qualified phase evidence");
+         for step in 1_u64..=4 {
+             let source_end = 90_000_000_000 + step * 200_000_000;
+             let at = reconnect_at + step * 200_000_000;
+             observe_source_clock_pair(at, at);
+-            observe_clock(7, playback_frame, at, false);
++            observe_clock(7, paused_clock_frame(at), at, authored_round);
+             let sequence = 5 + step;
+             let _ = observe_setup_sensor_frame_for_transport(binding, Some(next), frame(sequence, source_end, at));
+             refresh_source_projection(binding);
+@@ -3342,7 +3365,7 @@ fn paused_personal_model_only_revalidates_the_same_proven_polar_transport() {
+                     sequence, index, 40, vector(0.5)));
+             }
+             let current = state().lock().unwrap().as_ref().unwrap().core.snapshot(at);
+-            assert!(!current.playing);
++            assert_eq!(current.playing, authored_round);
+             if same_source {
+                 assert_eq!(current.experiment_completed_frames, frozen);
+             }
+diff --git a/apps/native-renderer-android/native/src/experiment_breathing_setup_tests.rs b/apps/native-renderer-android/native/src/experiment_breathing_setup_tests.rs
+index c8bc4e3465c586d1d81ad533e0ba511a1a9d7627..1c52e8ad95f8ee26ef760fed411af2d401ce82ab 100644
+--- a/apps/native-renderer-android/native/src/experiment_breathing_setup_tests.rs
++++ b/apps/native-renderer-android/native/src/experiment_breathing_setup_tests.rs
+@@ -709,10 +709,30 @@ fn stationary_gravity_does_not_create_a_model_from_labels() {
+     run(&mut setup, 1_764, 2_116_800, |_| Some([0.0, 0.0, 1.0]));
+     let status = setup.snapshot(time(2_116_800));
+     assert_eq!(status.calibration, CalibrationState::Failed);
+-    assert_eq!(status.failure, Some(SetupFailure::InsufficientRange));
++    assert_eq!(status.failure.unwrap().as_str(), "fit_axis_unresolved");
++    assert_eq!(status.failure.unwrap().measured_fit_span_ppm(), None);
+     assert!(setup.model().is_none());
+ }
+
++#[test]
++fn volume_fit_distinguishes_small_and_large_projected_spans() {
++    for (scale, reason) in [(0.05, "fit_range_too_small"), (4.0, "fit_range_too_large")] {
++        let mut setup = fresh_setup();
++        setup.start_calibration_for(SetupInput::PolarVolume, 7, time(0)).unwrap();
++        run(&mut setup, 1_764, 2_116_800, |frame| {
++            let angle = guided_vector(frame)[0].asin() * scale;
++            Some([angle.sin(), 0.0, angle.cos()])
++        });
++        let status = setup.snapshot(time(2_116_800));
++        assert_eq!(status.calibration, CalibrationState::Failed);
++        let failure = status.failure.unwrap();
++        assert_eq!(failure.as_str(), reason);
++        let span = failure.measured_fit_span_ppm().unwrap();
++        assert!(span < MIN_FIT_SPAN_PPM || span > MAX_FIT_SPAN_PPM);
++        assert!(setup.model().is_none());
++    }
++}
++
+ #[test]
+ fn missing_phases_and_signal_gaps_fail_closed() {
+     let mut setup = fresh_setup();
+diff --git a/apps/native-renderer-android/native/src/experiment_session_runtime.rs b/apps/native-renderer-android/native/src/experiment_session_runtime.rs
+index eba7c477d96c436c4fb6bd9b0438c440b6900434..5ece87c96f8778134a3edd8c1d8ff97241bb7207 100644
+--- a/apps/native-renderer-android/native/src/experiment_session_runtime.rs
++++ b/apps/native-renderer-android/native/src/experiment_session_runtime.rs
+@@ -238,7 +238,7 @@ struct Projection {
+     presentation: PresentationState,
+     active_time_ns: u64,
+     active_interval_started_ns: Option<u64>,
+-    authored_playback: Option<(String, u64)>,
++    authored_playback: Option<AuthoredAudioClock>,
+     completion: CompletionProgress,
+     recording_result: RecordingResult,
+     counts: SessionCounts,
+@@ -345,6 +345,27 @@ impl Default for Projection {
+ }
+
+ impl Projection {
++    fn authored_radius_cue(&self, now_ns: u64) -> Option<f64> {
++        let audio = self.authored_playback.as_ref()?;
++        let observed_ns = audio.position_observed_ns?;
++        if self.phase != SessionPhase::Active
++            || self.control_state != crate::experiment_session::ExperimentControlState::Running
++            || self.presentation != PresentationState::ImmersiveActive
++            || self.audio_technical_hold
++            || audio.ended
++            || observed_ns < self.control_event_elapsed_realtime_ns
++        {
++            return None;
++        }
++        let age_ns = now_ns.checked_sub(observed_ns)?;
++        // The condition player reports position once per second. Allow a short
++        // interpolation window, then wait for another actual media observation.
++        if age_ns > 1_250_000_000 {
++            return None;
++        }
++        audio.plan.intended_radius_progress(audio.position_ns.checked_add(age_ns)?)
++    }
++
+     fn observed_now(
+         &self,
+         now_ns: Option<u64>,
+@@ -465,8 +486,8 @@ impl Projection {
+                 "phase": phase_token(self.phase),
+                 "control_state": self.control_state.as_str(),
+                 "audio_technical_hold": self.audio_technical_hold,
+-                "scenario_id": self.authored_playback.as_ref().map(|(id, _)| id),
+-                "duration_ms": self.authored_playback.as_ref().map(|(_, duration)| duration / 1_000_000),
++                "scenario_id": self.authored_playback.as_ref().map(|audio| &audio.scenario),
++                "duration_ms": self.authored_playback.as_ref().map(|audio| audio.duration_ns / 1_000_000),
+                 "polar_input": self.polar_input_json(diagnostics_observed),
+                 "control_receipt_generation": self.control_receipt_generation,
+                 "control_receipt_revision": self.control_receipt_revision,
+@@ -894,6 +915,7 @@ struct RawPacketAdmission {
+ struct ProducerGate {
+     generation: u64,
+     accepting: bool,
++    authored_media: bool,
+     // Queue admission reserves a reversible cutoff claim. Each actor-validated
+     // terminal releases only its own claim; overlapping requests retain theirs.
+     terminal_claims: usize,
+@@ -1076,10 +1098,13 @@ impl RecordingBackend for ActualRecordingBackend {
+     }
+ }
+
++#[derive(Clone, Debug)]
+ struct AuthoredAudioClock {
+     scenario: String,
+     duration_ns: u64,
+     position_ns: u64,
++    position_observed_ns: Option<u64>,
++    plan: Arc<crate::session_recording_participant::ParticipantPlan>,
+     ended: bool,
+ }
+
+@@ -1516,8 +1541,8 @@ impl SessionWorker {
+         };
+         let finished_authored_audio = matches!(parsed.operation, ParsedOperation::AudioEnded)
+             && self.observe_authored_audio_end(parsed.expected_generation, parsed.at);
+-        let finished_authored_main = finished_authored_audio && self.authored_audio.as_ref()
+-            .is_some_and(|audio| audio.scenario == "haupt-15");
++        let needs_separate_main_outro = finished_authored_audio && self.authored_audio.as_ref()
++            .is_some_and(|audio| audio.scenario == "haupt-15" && audio.duration_ns == 900_000_000_000);
+         let outcome = self.apply_controller(parsed.expected_generation, parsed.at, command);
+         if !outcome.accepted {
+             self.pending_start = None;
+@@ -1591,6 +1616,9 @@ impl SessionWorker {
+             self.pending_terminal_operation =
+                 Some((outcome.generation, parsed.operation_id.clone()));
+         }
++        if finished_authored_audio {
++            self.close_producer_gate_and_drain(outcome.generation);
++        }
+         // Publish the reducer transition before any durable control operation.
+         // In particular a repeated B/Home interaction observes Saving/Exiting
+         // while finalization owns the control worker and cannot emit a route.
+@@ -1600,11 +1628,15 @@ impl SessionWorker {
+                 let stop = self.apply_internal(parsed.at, SessionCommand::RestartToExperimenter)?;
+                 self.refresh_controller_projection();
+                 self.process_effects(stop.effects, parsed.at)?;
+-                if finished_authored_main && matches!(self.controller.recording_result(), RecordingResult::Saved { completed: true }) {
++                if matches!(self.controller.recording_result(), RecordingResult::Saved { completed: true }) {
+                     self.projection_write(|projection| {
+                         projection.control_receipt_generation = outcome.generation;
+                         projection.control_receipt_revision = projection.control_receipt_revision.saturating_add(1);
+-                        projection.control_event = "main-outro";
++                        projection.control_event = if needs_separate_main_outro {
++                            "main-outro"
++                        } else {
++                            "authored-round-completed"
++                        };
+                         projection.control_event_elapsed_realtime_ns = parsed.at.get();
+                     });
+                 }
+@@ -1871,6 +1903,7 @@ impl SessionWorker {
+             return;
+         }
+         audio.position_ns = position_ns;
++        audio.position_observed_ns = Some(at.get());
+         match self.apply_internal(at, SessionCommand::Tick) {
+             Ok(outcome) => {
+                 if let Err(error) = self.process_effects(outcome.effects, at) {
+@@ -1995,14 +2028,18 @@ impl SessionWorker {
+                         Ok(()) => {
+                             let _ = identity;
+                             self.current_identity = Some(spec.experiment_identity.clone());
+-                            self.authored_audio = spec.participant.as_ref()
+-                                .and_then(|plan| plan.authored_playback(crate::experiment_breathing_setup_runtime::selected()))
+-                                .map(|(scenario, duration_ns)| AuthoredAudioClock {
++                            self.authored_audio = spec.participant.as_ref().and_then(|plan| {
++                                let selected = crate::experiment_breathing_setup_runtime::selected();
++                                let (scenario, duration_ns) = plan.authored_playback(selected)?;
++                                Some(AuthoredAudioClock {
+                                     scenario: scenario.to_owned(),
+                                     duration_ns,
+                                     position_ns: 0,
++                                    position_observed_ns: None,
++                                    plan: Arc::new(plan.clone()),
+                                     ended: false,
+-                                });
++                                })
++                            });
+                             self.current_session_key = Some(spec.started_at.as_str().to_owned());
+                             let active_guidance = spec
+                                 .experiment_identity
+@@ -2059,14 +2096,16 @@ impl SessionWorker {
+                             self.submitted_frame_generation.store(0, Ordering::Release);
+                             self.submitted_frame_sequence.store(0, Ordering::Release);
+                             self.submitted_frame_elapsed_ns.store(0, Ordering::Release);
++                            let authored_media = self.authored_audio.is_some();
+                             *self
+                                 .producer_gate
+                                 .write()
+                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = ProducerGate {
+                                 generation,
+-                                accepting: true,
++                                accepting: !authored_media,
++                                authored_media,
+                                 terminal_claims: 0,
+-                                resume_accepting: true,
++                                resume_accepting: !authored_media,
+                             };
+                             self.active_generation.store(generation, Ordering::Release);
+                             // RecordingPrepared is part of the same logical start operation.
+@@ -2141,6 +2180,14 @@ impl SessionWorker {
+                         let _ = self.process_effects(stopping.effects, at);
+                         return Err(format!("recording-control-persistence:{error}"));
+                     }
++                    if kind == SessionEventKind::OfficialStart && self.authored_audio.is_some() {
++                        crate::experiment_breathing_setup_runtime::set_authored_round_active(true);
++                        let mut gate = self.producer_gate.write().unwrap_or_else(|e| e.into_inner());
++                        if gate.generation == self.controller.generation() {
++                            gate.resume_accepting = true;
++                            gate.accepting = gate.terminal_claims == 0;
++                        }
++                    }
+                     self.projection_write(|projection| {
+                         if kind == SessionEventKind::OfficialStart {
+                             projection.official_started_ns = Some(at.get());
+@@ -2209,6 +2256,9 @@ impl SessionWorker {
+                     reason,
+                     threshold_reached,
+                 } => {
++                    if self.authored_audio.is_some() {
++                        crate::experiment_breathing_setup_runtime::set_authored_round_active(false);
++                    }
+                     self.projection_write(|projection| {
+                         projection.recording_ended_ns = Some(at.get());
+                         projection.finalization_timings = Default::default();
+@@ -2801,8 +2851,7 @@ impl SessionWorker {
+                 Ordering::Release,
+             );
+             projection.active_time_ns = self.controller.active_time_ns();
+-            projection.authored_playback = self.authored_audio.as_ref()
+-                .map(|audio| (audio.scenario.clone(), audio.duration_ns));
++            projection.authored_playback = self.authored_audio.clone();
+             projection.active_interval_started_ns = (self.controller.control_state()
+                 == crate::experiment_session::ExperimentControlState::Running
+                 && !self.controller.uses_audio_frame_time()
+@@ -3224,28 +3273,39 @@ impl ExperimentSessionRuntime {
+         let preparation_cycle = preparation_reservation
+             .as_ref()
+             .map_or_else(crate::meta_update_admission::session_cycle, |r| r.cycle);
+-        let terminal_generation = terminal_command_generation(raw);
+-        let mut terminal_gate = if let Some(generation) = terminal_generation {
+-            let mut gate = match self.producer_gate.try_write() {
++        let cutoff = producer_cutoff_command(raw);
++        let explicit_stop = cutoff.is_some_and(|(_, media_end)| !media_end);
++        let mut terminal_gate = if let Some((generation, media_end)) = cutoff {
++            // The one-shot media callback must establish its cutoff even
++            // when an in-flight sample briefly holds the producer gate.
++            let guard = if media_end {
++                self.producer_gate.write().map_err(TryLockError::Poisoned)
++            } else {
++                self.producer_gate.try_write()
++            };
++            let mut gate = match guard {
+                 Ok(gate) => gate,
+                 Err(TryLockError::WouldBlock) => {
+                     return self.cached(|cache| &cache.terminal_admission_busy)
+                 }
+                 Err(TryLockError::Poisoned(_)) => return self.cached(|cache| &cache.worker_closed),
+             };
+-            let prior_gate = *gate;
+-            if gate.generation == generation {
++            if gate.generation == generation && (!media_end || gate.authored_media) {
++                let prior_gate = *gate;
+                 if gate.terminal_claims == 0 {
+                     gate.resume_accepting = gate.accepting;
+                 }
+                 gate.terminal_claims += 1;
+                 gate.accepting = false;
++                Some((generation, prior_gate, gate))
++            } else {
++                None
+             }
+-            Some((generation, prior_gate, gate))
+         } else {
+             None
+         };
+-        let sender = if terminal_generation.is_some() {
++        // Keep media end ordered with its earlier playback callbacks.
++        let sender = if explicit_stop {
+             &self.terminal_sender
+         } else {
+             &self.command_sender
+@@ -3262,19 +3322,7 @@ impl ExperimentSessionRuntime {
+             }),
+         }) {
+             Ok(()) => self.cached(|cache| &cache.queued),
+-            Err(TrySendError::Full(_)) if terminal_generation.is_some() => {
+-                let (generation, prior_gate, gate) = terminal_gate
+-                    .as_mut()
+-                    .expect("terminal command holds the admission gate");
+-                if gate.generation == *generation
+-                    && self.active_generation.load(Ordering::Acquire) == *generation
+-                {
+-                    **gate = *prior_gate;
+-                }
+-                self.cached(|cache| &cache.terminal_queue_full)
+-            }
+-            Err(TrySendError::Full(_)) => self.cached(|cache| &cache.command_queue_full),
+-            Err(TrySendError::Disconnected(_)) => {
++            Err(error) => {
+                 if let Some((generation, prior_gate, gate)) = terminal_gate.as_mut() {
+                     if gate.generation == *generation
+                         && self.active_generation.load(Ordering::Acquire) == *generation
+@@ -3282,7 +3330,11 @@ impl ExperimentSessionRuntime {
+                         **gate = *prior_gate;
+                     }
+                 }
+-                self.cached(|cache| &cache.worker_closed)
++                match error {
++                    TrySendError::Full(_) if explicit_stop => self.cached(|cache| &cache.terminal_queue_full),
++                    TrySendError::Full(_) => self.cached(|cache| &cache.command_queue_full),
++                    TrySendError::Disconnected(_) => self.cached(|cache| &cache.worker_closed),
++                }
+             }
+         }
+     }
+@@ -3884,12 +3936,13 @@ impl ExperimentSessionRuntime {
+         record: SessionRecord,
+         raw_packet: Option<RawPacketAdmission>,
+     ) -> OfferOutcome {
+-        if !crate::experiment_breathing_setup_runtime::recording_sample_admitted_with_packet_receipt(
+-            &record,
+-            raw_packet.map(|packet| packet.receipt),
+-        ) {
+-            return OfferOutcome::NotAccepting;
+-        }
++        // Authored media owns its recording window. The shared loop still
++        // uses the original packet receipt when admitting buffered samples.
++        let shared_loop_admits =
++            crate::experiment_breathing_setup_runtime::recording_sample_admitted_with_packet_receipt(
++                &record,
++                raw_packet.map(|packet| packet.receipt),
++            );
+         // Serialize the decision between direct writes and the retry lane for
+         // raw packets. The control worker never takes this lock.
+         let _raw_order = raw_packet.map(|_| {
+@@ -3906,7 +3959,7 @@ impl ExperimentSessionRuntime {
+             Err(TryLockError::Poisoned(_)) => return OfferOutcome::WriterClosed,
+         };
+         let generation = gate.generation;
+-        if generation == 0 || !gate.accepting {
++        if generation == 0 || !gate.accepting || (!gate.authored_media && !shared_loop_admits) {
+             return OfferOutcome::NotAccepting;
+         }
+         let ordered_raw = raw_packet.is_some();
+@@ -4745,6 +4798,12 @@ pub(crate) fn request_control_from_native(
+     }
+ }
+
++pub(crate) fn current_authored_radius_cue(now_ns: u64) -> Option<f64> {
++    let runtime = runtime().ok()?;
++    let projection = runtime.projection.try_read().ok()?;
++    projection.authored_radius_cue(now_ns)
++}
++
+ pub(crate) fn current_control_receipt() -> Option<(
+     crate::experiment_session::ExperimentControlState,
+     u64,
+@@ -5464,15 +5523,16 @@ fn is_status_command(raw: &str) -> bool {
+     object.len() == 2 && object.get("operation").and_then(Value::as_str) == Some("status")
+ }
+
+-fn terminal_command_generation(raw: &str) -> Option<u64> {
++fn producer_cutoff_command(raw: &str) -> Option<(u64, bool)> {
+     // A partial operation/generation match is not permission to interrupt sampling.
+     // State, operation-history and monotonic validation remain serial actor work.
+     let parsed = parse_mutating_command(parse_command_value(raw).ok()?, Instant::now()).ok()?;
+-    matches!(
+-        parsed.operation,
+-        ParsedOperation::RestartToExperimenter | ParsedOperation::SaveAndExit
+-    )
+-    .then_some(parsed.expected_generation)
++    let media_end = match parsed.operation {
++        ParsedOperation::RestartToExperimenter | ParsedOperation::SaveAndExit => false,
++        ParsedOperation::AudioEnded => true,
++        _ => return None,
++    };
++    Some((parsed.expected_generation, media_end))
+ }
+
+ fn parse_audio_identity(object: &Map<String, Value>) -> Result<AudioAssetIdentity, &'static str> {
+@@ -5901,6 +5961,59 @@ mod tests {
+             json!([[0,"instruction"],[960_768,"rest"]]));
+     }
+
++    #[test]
++    fn full_authored_rounds_accept_polar_and_keep_instruction_and_outro_samples() {
++        check_authored_media_clock("probe-5", 15_232_176, 345_400, 345_400,
++            json!([[0,"instruction"],[2_002_176,"inhale"]]));
++        check_authored_media_clock("haupt-15", 40_527_900, 919_000, 918_999,
++            json!([[0,"instruction_1"],[13_230_000,"inhale"],[39_690_000,"outro"]]));
++    }
++
++    #[test]
++    fn authored_radius_cue_requires_live_playback_and_guided_phase() {
++        use crate::experiment_session::ExperimentControlState;
++        let plan = crate::session_recording_participant::ParticipantPlan::parse(&json!({
++            "participant_id": "Tes_30_N", "scenario_id": "probe-5",
++            "scenario_sha256": "a".repeat(64), "sample_rate": 44100,
++            "total_frames": 15_232_176, "full_round": true,
++            "phases": [[0,"instruction"], [2_002_176,"inhale"], [2_178_576,"hold_in"],
++                [2_354_976,"exhale"], [2_531_376,"hold_out"]]
++        })).unwrap();
++        let (scenario, duration_ns) = plan.authored_playback(true).unwrap();
++        let start = (2_002_176_u64 * 1_000_000_000).div_ceil(44_100);
++        assert_eq!(plan.intended_radius_progress(start - 1), None);
++        assert_eq!(plan.intended_radius_progress(start), Some(0.0));
++        assert_eq!(plan.intended_radius_progress(start + 4_000_000_000), Some(1.0));
++        assert_eq!(plan.intended_radius_progress(start + 10_000_000_000), Some(0.5));
++        assert_eq!(plan.intended_radius_progress(start + 12_000_000_000), Some(0.0));
++        assert_eq!(plan.intended_radius_progress(duration_ns), None);
++
++        let at = 70_000_000_000;
++        let mut projection = Projection {
++            phase: SessionPhase::Active,
++            control_state: ExperimentControlState::Running,
++            presentation: PresentationState::ImmersiveActive,
++            control_event_elapsed_realtime_ns: at - 1,
++            authored_playback: Some(AuthoredAudioClock {
++                scenario: scenario.to_owned(), duration_ns,
++                position_ns: start + 1_000_000_000,
++                position_observed_ns: Some(at),
++                plan: Arc::new(plan), ended: false,
++            }),
++            ..Projection::default()
++        };
++        assert_eq!(projection.authored_radius_cue(at - 1), None);
++        assert_eq!(projection.authored_radius_cue(at + 1_000_000_000), Some(0.5));
++        assert_eq!(projection.authored_radius_cue(at + 1_300_000_000), None);
++        projection.control_state = ExperimentControlState::Paused;
++        assert_eq!(projection.authored_radius_cue(at + 200_000_000), None);
++        projection.control_state = ExperimentControlState::Running;
++        projection.control_event_elapsed_realtime_ns = at + 300_000_000;
++        assert_eq!(projection.authored_radius_cue(at + 400_000_000), None);
++        projection.authored_playback.as_mut().unwrap().position_observed_ns = Some(at + 400_000_000);
++        assert_eq!(projection.authored_radius_cue(at + 400_000_000), Some(0.25));
++    }
++
+     #[test]
+     fn authored_probe_uses_media_positions_and_saves_after_five_minutes() {
+         check_authored_media_clock("probe-5", 13_230_000, 300_000, 299_999,
+@@ -5944,6 +6057,11 @@ mod tests {
+         if scenario == "haupt-15" {
+             participant["authored_main"] = json!(true);
+         }
++        let full_round = matches!(frames, 15_232_176 | 40_527_900);
++        if full_round {
++            participant["full_round"] = json!(true);
++            participant["preparation_id"] = json!("12345678-1234-4234-8234-123456789abc");
++        }
+         let session = SelectedControllerStudy::start_with_participant(Some(participant));
+         let runtime = &session.runtime;
+         let readback = |needle: &str| {
+@@ -5959,6 +6077,73 @@ mod tests {
+         assert_eq!(readback("\"control_state\":\"running\"")["duration_ms"], duration);
+         assert_eq!(readback("\"control_state\":\"running\"")["active_time_ms"], 0);
+         runtime.apply_command_json(&command("audio-started", "media-start", 1, 17_025_000_000));
++        readback("\"last_operation_id\":\"media-start\"");
++        let sample = |sequence, at| runtime.try_offer(SessionRecord::PolarEcg(PolarEcgBatch {
++            frame_sequence: sequence,
++            samples: vec![PolarEcgSample {
++                source_sequence: sequence,
++                sample_index: 0,
++                source_time: SourceTimestamp { clock: SourceClock::PolarSensor, value_ns: at },
++                received_source: SourceTimestamp { clock: SourceClock::JavaNanoTime, value_ns: at },
++                observed_at: MonotonicNanos::new(at),
++                microvolts: 141,
++            }].into_boxed_slice(),
++        }));
++        if full_round || scenario == "free-exploration" {
++            let outcome = sample(1, 17_027_000_000);
++            assert!(matches!(outcome, OfferOutcome::Accepted { .. } | OfferOutcome::AdmissionBusy),
++                "{scenario} first sample: {outcome:?}, gate: {:?}", runtime.producer_gate.read().unwrap());
++            let at = 17_028_000_000;
++            let observed_at = MonotonicNanos::new(at);
++            let host = SourceTimestamp { clock: SourceClock::JavaNanoTime, value_ns: at };
++            let tracker = SourceTimestamp { clock: SourceClock::OpenXrTime, value_ns: at };
++            let motion = SessionRecord::PolarAcc(PolarAccBatch {
++                frame_sequence: 1,
++                samples: vec![PolarAccSample {
++                    source_sequence: 1,
++                    sample_index: 0,
++                    source_time: SourceTimestamp { clock: SourceClock::PolarSensor, value_ns: at },
++                    received_source: host,
++                    observed_at,
++                    xyz_mg: [0.0, 0.0, 1000.0],
++                }].into_boxed_slice(),
++            });
++            let breath = SessionRecord::Breath(BreathObservation {
++                assessment_source: Some("polar-acc"),
++                tracking_status: Some("valid"),
++                polar_source_provenance: Some(crate::polar_composition_adapters::PolarPresentationProvenance {
++                    policy: "latest-java-sample-smoothed-at-xr-target",
++                    java_before_ns: at - 1000,
++                    java_after_ns: at + 1000,
++                    xr_target_ns: at,
++                    java_target_ns: at,
++                    source_left_sequence_id: 1,
++                    source_right_sequence_id: 1,
++                    source_left_host_ns: at - 1000,
++                    source_right_host_ns: at - 1000,
++                    source_left_sensor_ns: at - 1000,
++                    source_right_sensor_ns: at - 1000,
++                }),
++                guidance_bias_revision: 0,
++                source_sequence: 1,
++                sampled_at: tracker,
++                observed_source: tracker,
++                observed_at,
++                phase: BreathPhase::Inhale,
++                unbiased_phase: BreathPhase::Inhale,
++                guidance_phase: None,
++                guidance_bias_percent: 0,
++                guidance_active_time_ms: None,
++                volume01: Some(0.5),
++                quality01: 1.0,
++                settings_revision: 1,
++            });
++            for record in [motion, breath] {
++                let outcome = runtime.try_offer(record);
++                assert!(matches!(outcome, OfferOutcome::Accepted { .. } | OfferOutcome::AdmissionBusy),
++                    "{scenario} Polar observation: {outcome:?}");
++            }
++        }
+         position("stale-media-clock", 0, 17_030_000_000, 40_000);
+         position("actual-media-clock", 1, 17_035_000_000, 22_000);
+         readback("\"active_time_ms\":22000");
+@@ -5967,16 +6152,33 @@ mod tests {
+         position("paused-media-clock", 1, 17_045_000_000, 32_000);
+         runtime.apply_command_json(&command("resume", "media-resume", 1, 17_050_000_000));
+         assert_eq!(readback("\"control_state\":\"running\"")["active_time_ms"], 22000);
+-        position("ending-media-clock", 1, 17_055_000_000, duration + 1);
++        let end_at = 17_036_000_000 + duration * 1_000_000;
++        position("ending-media-clock", 1, end_at - 3_000_000, duration + 1);
+         assert_eq!(readback(&format!("\"active_time_ms\":{last_ms}"))["completion"], "not-reached");
+-        runtime.apply_command_json(&command("audio-ended", "media-end", 1, 17_060_000_000));
+-        if scenario == "haupt-15" {
+-            let completed = readback("\"control_event\":\"main-outro\"");
+-            assert_eq!(completed["phase"], "idle");
+-            assert_eq!(completed["control_receipt_generation"], 1);
++        if full_round || scenario == "free-exploration" {
++            let outcome = sample(2, end_at - 2_000_000);
++            assert!(matches!(outcome, OfferOutcome::Accepted { .. } | OfferOutcome::AdmissionBusy),
++                "{scenario} final sample: {outcome:?}");
++        }
++        if full_round || scenario == "free-exploration" {
++            let (entered, resume) = session.pause_worker();
++            entered.recv_timeout(Duration::from_secs(2)).unwrap();
++            let receipt = runtime.apply_command_json(&command("audio-ended", "media-end", 1, end_at));
++            let after_end = sample(3, end_at + 1_000_000);
++            resume.send(()).unwrap();
++            assert!(receipt.contains("queued"), "{receipt}");
++            assert_eq!(after_end, OfferOutcome::NotAccepting);
+         } else {
+-            assert_ne!(readback("\"phase\":\"idle\"")["control_event"], "main-outro");
++            runtime.apply_command_json(&command("audio-ended", "media-end", 1, end_at));
+         }
++        let closeout_event = if scenario == "haupt-15" && !full_round {
++            "main-outro"
++        } else {
++            "authored-round-completed"
++        };
++        let completed = readback(&format!("\"control_event\":\"{closeout_event}\""));
++        assert_eq!(completed["phase"], "idle");
++        assert_eq!(completed["control_receipt_generation"], 1);
+         let directory = session.root.join("utc-ns-01725000000000000000");
+         let final_record: Value = serde_json::from_slice(&fs::read(directory.join("final.json")).unwrap()).unwrap();
+         assert_eq!(final_record["completed"], true);
+@@ -5984,6 +6186,23 @@ mod tests {
+         assert_eq!(final_record["participant_csv"]["name"], format!("Tes_30_N_2024-08-30_{scenario}_r1.csv"));
+         let events = fs::read_to_string(directory.join("events.jsonl")).unwrap();
+         assert_eq!(events.matches("\"audio-ended\"").count(), 1);
++        if full_round || scenario == "free-exploration" {
++            let csv = fs::read_to_string(directory.join(final_record["participant_csv"]["name"].as_str().unwrap())).unwrap();
++            let rows: Vec<_> = csv.lines().filter(|line| line.contains(",ecg,")).collect();
++            assert_eq!(rows.len(), 2, "{csv}");
++            assert!(csv.lines().any(|line| line.contains(",accelerometer,") && line.split(',').nth(7) == Some("8000")));
++            assert!(csv.lines().any(|line| line.contains(",breath,") && line.split(',').nth(20) == Some("inhale")));
++            // V4 streams leave per-sample playback cells empty. The native
++            // clock events and bound phase offsets establish those windows.
++            assert_eq!(rows[0].split(',').nth(7), Some("7000"));
++            let tail_us: u64 = rows[1].split(',').nth(7).unwrap().parse().unwrap();
++            assert!(tail_us > (duration - 20) * 1000 && tail_us < (duration + 20) * 1000);
++            let saved_participant = &final_record["participant"];
++            assert_eq!(saved_participant.get("full_round").is_some(), full_round);
++            let restored = crate::session_recording_participant::ParticipantRun::restore(saved_participant).unwrap();
++            assert_eq!(restored.metadata(), *saved_participant);
++            assert_eq!(sample(3, end_at + 10_000_000), OfferOutcome::NotAccepting);
++        }
+     }
+
+     #[test]
+@@ -8542,7 +8761,7 @@ mod tests {
+                     .unwrap();
+             value.as_object_mut().unwrap().remove(missing);
+             let raw = value.to_string();
+-            assert_eq!(terminal_command_generation(&raw), None);
++            assert_eq!(producer_cutoff_command(&raw), None);
+             runtime.apply_command_json(&raw);
+             assert!(runtime.producer_gate.read().unwrap().accepting);
+             wait_for(
+diff --git a/apps/native-renderer-android/native/src/session_recording_participant.rs b/apps/native-renderer-android/native/src/session_recording_participant.rs
+index 7ff26298554891eae1741cefa595ad0fee840c2a..274d7c02946781d4d3628db968fd0c390f5f0a42 100644
+--- a/apps/native-renderer-android/native/src/session_recording_participant.rs
++++ b/apps/native-renderer-android/native/src/session_recording_participant.rs
+@@ -92,12 +92,14 @@ pub(crate) struct ParticipantPlan {
+     duration_ns: u64,
+     phases: Vec<(u64, String)>,
+     authored_main: bool,
++    full_round: bool,
+ }
+
+ impl ParticipantPlan {
+     pub(crate) fn parse(value: &Value) -> Result<Self, &'static str> {
+         const BAD: &str = "participant-plan-invalid";
+         let authored_main = value.get("authored_main").is_some();
++        let full_round = value.get("full_round").is_some();
+         let preparation_id = value
+             .get("preparation_id")
+             .map(|identity| identity.as_str().filter(|id| valid_uuid(id)).map(str::to_owned).ok_or(BAD))
+@@ -105,7 +107,10 @@ impl ParticipantPlan {
+         value
+             .as_object()
+             .filter(|object| {
+-                object.len() == 6 + usize::from(authored_main) + usize::from(preparation_id.is_some())
++                object.len() == 6
++                    + usize::from(authored_main)
++                    + usize::from(full_round)
++                    + usize::from(preparation_id.is_some())
+             })
+             .ok_or(BAD)?;
+         let participant = ParticipantId::parse(value["participant_id"].as_str().ok_or(BAD)?)?;
+@@ -121,7 +126,14 @@ impl ParticipantPlan {
+             .as_u64()
+             .filter(|rate| (8000..=48000).contains(rate))
+             .ok_or(BAD)?;
+-        let expected_frames = scenario_frames(scenario, rate).ok_or(BAD)?;
++        if full_round && (value["full_round"] != true || scenario == "haupt-15" && !authored_main) {
++            return Err(BAD);
++        }
++        let expected_frames = if full_round {
++            full_round_frames(scenario, rate)
++        } else {
++            scenario_frames(scenario, rate)
++        }.ok_or(BAD)?;
+         let frames = value["total_frames"]
+             .as_u64()
+             .filter(|frames| *frames == expected_frames)
+@@ -153,6 +165,20 @@ impl ParticipantPlan {
+         if phases[0].0 != 0 {
+             return Err(BAD);
+         }
++        if full_round {
++            let boundary = match scenario {
++                "probe-5" => phases[0].1 == "instruction" && phases.get(1).is_some_and(|phase| {
++                    phase.0 == (2_002_176 * NANOS_PER_SECOND).div_ceil(rate) && phase.1 == "inhale"
++                }),
++                "haupt-15" => phases.last().is_some_and(|phase| {
++                    phase.0 == 900 * NANOS_PER_SECOND && phase.1 == "outro"
++                }),
++                _ => false,
++            };
++            if !boundary {
++                return Err(BAD);
++            }
++        }
+         Ok(Self {
+             participant,
+             preparation_id,
+@@ -161,6 +187,7 @@ impl ParticipantPlan {
+             duration_ns: (frames * NANOS_PER_SECOND).div_ceil(rate),
+             phases,
+             authored_main,
++            full_round,
+         })
+     }
+
+@@ -190,13 +217,32 @@ impl ParticipantPlan {
+     }
+
+     fn phase_at(&self, elapsed_ns: u64) -> &str {
+-        let phase = self
+-            .phases
+-            .partition_point(|(offset, _)| *offset <= elapsed_ns);
+-        phase
+-            .checked_sub(1)
++        self.phase_index_at(elapsed_ns)
+             .map_or("unknown", |index| self.phases[index].1.as_str())
+     }
++
++    fn phase_index_at(&self, elapsed_ns: u64) -> Option<usize> {
++        self.phases
++            .partition_point(|(offset, _)| *offset <= elapsed_ns)
++            .checked_sub(1)
++    }
++
++    pub(crate) fn intended_radius_progress(&self, elapsed_ns: u64) -> Option<f64> {
++        if elapsed_ns >= self.duration_ns {
++            return None;
++        }
++        let index = self.phase_index_at(elapsed_ns)?;
++        let (start, phase) = &self.phases[index];
++        let end = self.phases.get(index + 1).map_or(self.duration_ns, |next| next.0);
++        let fraction = (elapsed_ns - start) as f64 / (end - start) as f64;
++        match phase.as_str() {
++            "inhale" => Some(fraction),
++            "hold_in" => Some(1.0),
++            "exhale" => Some(1.0 - fraction),
++            "hold_out" => Some(0.0),
++            _ => None,
++        }
++    }
+ }
+
+ fn scenario_frames(scenario: &str, rate: u64) -> Option<u64> {
+@@ -211,6 +257,17 @@ fn scenario_frames(scenario: &str, rate: u64) -> Option<u64> {
+     Some(seconds * rate)
+ }
+
++fn full_round_frames(scenario: &str, rate: u64) -> Option<u64> {
++    if rate != EXPLORATION_SAMPLE_RATE {
++        return None;
++    }
++    match scenario {
++        "probe-5" => Some(15_232_176),
++        "haupt-15" => Some(40_527_900),
++        _ => None,
++    }
++}
++
+ fn scenario_duration_ns(scenario: &str) -> Option<u64> {
+     let frames = scenario_frames(scenario, EXPLORATION_SAMPLE_RATE)?;
+     Some((frames * NANOS_PER_SECOND).div_ceil(EXPLORATION_SAMPLE_RATE))
+@@ -271,7 +328,16 @@ impl ParticipantRun {
+         const BAD: &str = "participant-recovery-metadata-invalid";
+         let participant = ParticipantId::parse(value["participant_id"].as_str().ok_or(BAD)?)?;
+         let scenario = value["scenario_id"].as_str().ok_or(BAD)?;
+-        let duration_ns = scenario_duration_ns(scenario).ok_or(BAD)?;
++        let full_round = value.get("full_round").is_some();
++        let duration_ns = if full_round {
++            if value["full_round"] != true {
++                return Err(BAD);
++            }
++            let frames = full_round_frames(scenario, EXPLORATION_SAMPLE_RATE).ok_or(BAD)?;
++            (frames * NANOS_PER_SECOND).div_ceil(EXPLORATION_SAMPLE_RATE)
++        } else {
++            scenario_duration_ns(scenario).ok_or(BAD)?
++        };
+         let sha256 = value["scenario_sha256"]
+             .as_str()
+             .filter(|hash| valid_hash(hash))
+@@ -318,6 +384,7 @@ impl ParticipantRun {
+                 duration_ns,
+                 phases,
+                 authored_main: false,
++                full_round,
+             },
+             index,
+             uuid: uuid.to_owned(),
+@@ -350,6 +417,9 @@ impl ParticipantRun {
+         if !self.plan.phases.is_empty() {
+             metadata["phase_offsets_ns"] = json!(self.plan.phases);
+         }
++        if self.plan.full_round {
++            metadata["full_round"] = json!(true);
++        }
+         metadata
+     }
+
+diff --git a/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionCommandGateway.java b/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionCommandGateway.java
+index e426aa38a6d6372032085c7317bd798a06f5ec86..32dfb6be62792c07f1b11f59778b200137ba67b2 100644
+--- a/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionCommandGateway.java
++++ b/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionCommandGateway.java
+@@ -151,6 +151,7 @@ public final class ExperimentSessionCommandGateway {
+         }, wifiSetup != null && !phonePairingEnabled, wifiSetup != null || phonePairingEnabled);
+         controlMode.onChange(new Runnable(){@Override public void run(){controlModeChanged();}});
+         preferences=context.getSharedPreferences("experiment-session-command-gateway",Context.MODE_PRIVATE);
++        if (privateLanData) RoundAudioMix.install(context);
+         if(!preferences.contains("device"))preferences.edit().putString("device",ExperimentSessionBleProtocol.newHex(16)).commit();
+         if(phonePairingEnabled)try{
+             trustedPhones=new ExperimentTrustedPhones(new ExperimentTrustedPhones.Store(){
+@@ -902,6 +903,14 @@ public final class ExperimentSessionCommandGateway {
+                         String state = original.optString("state");
+                         if ("confirmed".equals(state) || "rejected".equals(state)) return original;
+                     }
++                    if ("audio-mix".equals(action)) {
++                        if (!privateLanData || !enrolled || !remoteAvailable() || !RoundAudioMix.enabled()) {
++                            throw new SecurityException("audio-mix-unavailable");
++                        }
++                        admittedEffect.check();
++                        controlMode.readSnapshot().requireRemoteCommands();
++                        return RoundAudioMix.apply(payload);
++                    }
+                     if ("meta-update".equals(action)) {
+                         if(!privateLanData||!enrolled||!remoteAvailable())throw new SecurityException("meta-update-controller-unavailable");
+                         admittedEffect.check();
+@@ -961,6 +970,7 @@ public final class ExperimentSessionCommandGateway {
+                         if(enrolled)response.put("apk",apkIdentity==null?JSONObject.NULL:new JSONObject(apkIdentity.toString()));
+                         if(enrolled)response.put("kiosk",BreathCompositionPanelModule.remoteKioskProjection());
+                         if (enrolled && backgroundMusic != null) response.put("background_music", backgroundMusic.status());
++                        if (enrolled && RoundAudioMix.enabled()) response.put("audio_mix", RoundAudioMix.status());
+                         if(enrolled){JSONObject update=NativeRendererMetaUpdate.status();if(update!=null){response.put("meta_update",update);if(update.optInt("v")==2){response.put("meta_update_control",1);if(update.opt("can_end_preparation") instanceof Boolean)response.put("meta_update_preparation",1);}}}
+                         response.put("ecg_preview", enrolled ? 1 : 0);
+                         if (!enrolled) response.put("recordings", 0);
+@@ -1208,9 +1218,15 @@ public final class ExperimentSessionCommandGateway {
+             if (save && probeInstruction != null) retireProbeInstruction();
+             if (start != null) {
+                 String armedScenario = start.optString("scenario_id");
++                boolean fullProbe = false;
+                 if ("probe-5".equals(armedScenario)) {
+-                    deferProbeStart(request, start);
+-                    return journal.original(id);
++                    String plan = delegate instanceof WifiDelegate ? ((WifiDelegate) delegate).recordingPlan("probe-5") : null;
++                    fullProbe = plan != null && Boolean.TRUE.equals(new JSONObject(plan).opt("full_round"));
++                    if (!fullProbe) {
++                        deferProbeStart(request, start);
++                        return journal.original(id);
++                    }
++                    if (!probeStartReady(start)) throw new SecurityException("probe-start-unavailable");
+                 }
+                 boolean authoredMain = "haupt-15".equals(armedScenario) && delegate instanceof WifiDelegate
+                     && ((WifiDelegate) delegate).hasAuthoredMain();
+@@ -1218,7 +1234,7 @@ public final class ExperimentSessionCommandGateway {
+                         || !BreathingSetupAudio.status().optBoolean("ready"))) {
+                     throw new SecurityException("main-breathing-input-unavailable");
+                 }
+-                if (!"free-exploration".equals(armedScenario) && !authoredMain) {
++                if (!"free-exploration".equals(armedScenario) && !authoredMain && !fullProbe) {
+                     deferMainStart(id, request);
+                     return journal.original(id);
+                 }
+diff --git a/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionGatewayProtocol.java b/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionGatewayProtocol.java
+index 8550b4e0ec87a528db97efcc6f37fb0aa7713b43..98700298689323078276f4f1ab2a51913f4d85d5 100644
+--- a/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionGatewayProtocol.java
++++ b/apps/native-renderer-android/panel-modules/breath-composition/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ExperimentSessionGatewayProtocol.java
+@@ -219,7 +219,7 @@ public final class ExperimentSessionGatewayProtocol {
+                     || privateLan && ("ecg-preview".equals(action) || "scenario-arm".equals(action)
+                         || "participant-arm".equals(action) || "recenter".equals(action)
+                         || "breath-setup".equals(action) || "kiosk".equals(action) || "meta-update".equals(action)
+-                        || "background-music".equals(action)));
++                        || "background-music".equals(action) || "audio-mix".equals(action)));
+             if(!hex(nonce,32) || !allowedAction
+                     || !constant(hmac(key,"RQG1|"+controller+"|"+epoch+"|"+nonce+"|"+action+"|"+payload),string(request,"mac")))
+                 throw new SecurityException("authentication-failed");
+@@ -239,6 +239,7 @@ public final class ExperimentSessionGatewayProtocol {
+             result.remove("setup");
+             result.remove("kiosk");
+             result.remove("background_music");
++            result.remove("audio_mix");
+             result.remove("apk");
+             result.remove("meta_update");
+             result.remove("meta_update_control");
+diff --git a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudio.java b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudio.java
+index fb5c77d50c32a7e79f1b35dfa897bfd9a9df8c9d..2c04a5c966e5a47df26ab0c47f095a2f08016827 100644
+--- a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudio.java
++++ b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudio.java
+@@ -28,6 +28,8 @@ final class BreathingSetupAudio implements AutoCloseable {
+     private static final AtomicLong GENERATIONS = new AtomicLong();
+     private static volatile BreathingSetupAudio appLifetime;
+     private static volatile boolean selected;
++    private static volatile float speechGain = 1f;
++    static void setSpeechGain(float gain) { speechGain = gain; }
+     private static volatile String installError = "breathing-loop-not-initialized";
+
+     interface Clock { long nowNs(); }
+@@ -310,12 +312,48 @@ final class BreathingSetupAudio implements AutoCloseable {
+         owner.call(new Callable<Void>() { public Void call() throws Exception {
+             synchronized (owner) {
+                 if (owner.closed || !owner.initialized) throw new IllegalStateException("breathing-loop-unavailable");
+-                owner.player.setMuted(muted);
++                owner.instructionMuted = muted;
++                owner.player.setMuted(muted || owner.authoredMuteOwner != null);
+             }
+             return null;
+         }});
+     }
+
++    /** Authored playback owns audible cues, while setup still clocks calibrated input. */
++    static void muteForAuthoredRound(final Object token, final boolean muted) {
++        final BreathingSetupAudio owner = appLifetime;
++        if (owner == null && !muted) return;
++        if (owner == null) throw new IllegalStateException("breathing-loop-unavailable");
++        try {
++            owner.call(() -> {
++                owner.setAuthoredMute(token, muted);
++                return null;
++            });
++        } catch (OutcomeUncertainException uncertain) {
++            throw uncertain;
++        } catch (Exception error) {
++            throw new IllegalStateException("breathing-loop-authored-mute-failed", error);
++        }
++    }
++
++    private synchronized void setAuthoredMute(Object token, boolean muted) {
++        if (!muted) {
++            if (authoredMuteOwner != token) return;
++            authoredMuteOwner = null;
++            if (!closed && initialized) player.setMuted(instructionMuted);
++            return;
++        }
++        if (closed || !initialized || !started || !transportUsable
++                || authoredMuteOwner != null && authoredMuteOwner != token) {
++            throw new IllegalStateException("breathing-loop-authored-clock-unavailable");
++        }
++        if (authoredMuteOwner != token) {
++            authoredMuteOwner = token;
++            player.setMuted(true);
++        }
++        resume();
++    }
++
+     static void pauseLoop() { control(false); }
+     static void resumeLoop() { control(true); }
+     private static void control(final boolean resume) {
+@@ -351,6 +389,8 @@ final class BreathingSetupAudio implements AutoCloseable {
+     private final Object playFence = new Object();
+     private volatile boolean pollInProgress, transportPreparing;
+     private boolean transportUsable;
++    private boolean instructionMuted;
++    private Object authoredMuteOwner;
+     private volatile String failure = "";
+     private String recoveryId = "";
+     private String parkedCycle = "";
+@@ -673,7 +713,10 @@ final class BreathingSetupAudio implements AutoCloseable {
+         synchronized(this) {
+             transportPreparing=true;transportUsable=false;started=false;
+             try {
+-                player.release();player.prepare(pcm,contract.sampleRate,contract.cycleFrames);
++                player.release();
++                authoredMuteOwner = null;
++                player.setMuted(instructionMuted);
++                player.prepare(pcm,contract.sampleRate,contract.cycleFrames);
+                 generation=GENERATIONS.incrementAndGet();head=new BreathingSetupAudioContract.PlaybackHead(contract.sampleRate);
+                 frame=0;lastAdvanceNs=0;rawHead=-1;actualPlaying=false;
+                 platformDiagnostics="{}";lastPlatformDiagnosticsNs=0;
+@@ -756,6 +799,7 @@ final class BreathingSetupAudio implements AutoCloseable {
+     private static final class StaticPlayer implements Player {
+         private AudioTrack track;
+         private boolean muted;
++        private float appliedGain = -1f;
+         public void prepare(byte[] pcm, int rate, int frames) {
+             track = new AudioTrack.Builder()
+                 .setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+@@ -771,15 +815,22 @@ final class BreathingSetupAudio implements AutoCloseable {
+             setMuted(muted);
+         }
+         public void setMuted(boolean value) {
+-            if (track != null && track.setVolume(value ? 0f : 1f) != AudioTrack.SUCCESS)
+-                throw new IllegalStateException("breathing-audiotrack-volume-unavailable");
+             muted = value;
++            updateGain();
++        }
++        private void updateGain() {
++            float gain = muted ? 0f : speechGain;
++            if (track != null && appliedGain != gain) {
++                if (track.setVolume(gain) != AudioTrack.SUCCESS)
++                    throw new IllegalStateException("breathing-audiotrack-volume-unavailable");
++                appliedGain = gain;
++            }
+         }
+         public void play() { track.play(); }
+         public void pause() { track.pause(); }
+-        public boolean playing() { return track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING; }
++        public boolean playing() { updateGain(); return track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING; }
+         public int head() { return track.getPlaybackHeadPosition(); }
+-        public void release() { if (track != null) { track.release(); track = null; } }
++        public void release() { if (track != null) { track.release(); track = null; appliedGain = -1f; } }
+         public void diagnostics(JSONObject result) throws Exception {
+             AudioTimestamp timestamp = new AudioTimestamp();
+             boolean available = track.getTimestamp(timestamp);
+diff --git a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java
+index ead71886a8ea02422e51ff002082523db03d2557..f39ec97c91ddaddd1bdbfc3cfd755bcc70074345 100644
+--- a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java
++++ b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java
+@@ -28,6 +28,7 @@ final class ConditionAudioAndroidMediaBackendFactory
+             throw new IllegalStateException("probe-instruction-unavailable");
+         }
+         default boolean hasAuthoredMain() { return false; }
++        default long explorationMusicStartMs() { return Long.MAX_VALUE; }
+         default Runnable playMainOutro(Runnable completed, Runnable failed) throws Exception {
+             throw new IllegalStateException("main-outro-unavailable");
+         }
+@@ -114,14 +115,19 @@ final class ConditionAudioAndroidMediaBackendFactory
+         if (track == null || track.player == null) {
+             throw new IllegalStateException("audio-track-not-ready");
+         }
++        MediaPlayer bed = null;
+         try {
+-            if (scenarioId.isEmpty()) return new SessionBackend(this, provider, track.player, null, listener, false);
++            if (scenarioId.isEmpty()) return new SessionBackend(this, provider, track.player, null, listener, false, false, Long.MAX_VALUE);
++            boolean exploration = "free-exploration".equals(scenarioId);
++            if (RoundAudioMix.enabled() && !exploration) bed = prepareRoundBed(assets);
+             boolean authoredMain = "haupt-15".equals(scenarioId) && scenarios != null && scenarios.hasAuthoredMain();
+             if (!authoredMain && BreathingSetupAudio.continuousMain(scenarioId)) {
+                 if (BreathingSetupAudio.mainRecordingPlan(scenarioId) == null) {
+                     throw new IllegalStateException("breathing-loop-not-ready");
+                 }
+-                return new ContinuousMainBackend(this, provider, track.player, listener);
++                MediaPlayer background = bed == null ? track.player : bed;
++                if (bed != null) track.player.release();
++                return new ContinuousMainBackend(this, provider, background, listener, bed != null);
+             }
+             if (scenarios == null || !scenarios.ids().contains(scenarioId)) {
+                 throw new IllegalArgumentException("scenario-track-unavailable");
+@@ -129,8 +135,12 @@ final class ConditionAudioAndroidMediaBackendFactory
+             MediaPlayer timeline = scenarios.prepare(scenarioId);
+             boolean standalone = authoredMain || "free-exploration".equals(scenarioId)
+                 || "probe-5".equals(scenarioId) && scenarios.hasProbeInstruction();
+-            return new SessionBackend(this, provider, timeline, track.player, listener, standalone);
++            MediaPlayer background = bed == null ? track.player : bed;
++            if (bed != null) track.player.release();
++            return new SessionBackend(this, provider, timeline, background, listener, standalone,
++                    bed != null, exploration ? scenarios.explorationMusicStartMs() : Long.MAX_VALUE);
+         } catch (Exception error) {
++            if (bed != null) bed.release();
+             synchronized (lock) {
+                 if (closed) track.player.release();
+                 else prepared.put(provider.conditionId, track);
+@@ -139,6 +149,18 @@ final class ConditionAudioAndroidMediaBackendFactory
+         }
+     }
+
++    private static MediaPlayer prepareRoundBed(AssetManager assets) throws Exception {
++        MediaPlayer player = new MediaPlayer();
++        try (AssetFileDescriptor track = assets.openFd(RoundAudioMix.TRACK)) {
++            player.setDataSource(track.getFileDescriptor(), track.getStartOffset(), track.getLength());
++            player.prepare();
++            return player;
++        } catch (Exception error) {
++            player.release();
++            throw error;
++        }
++    }
++
+     private void prepareTrack(final ConditionAudioContract.Provider provider) {
+         try {
+             verifyPackagedAsset(provider);
+@@ -253,10 +275,13 @@ final class ConditionAudioAndroidMediaBackendFactory
+         private long admittedGeneration = -1;
+         private boolean mainEnded;
+         private boolean failureCleanup;
++        private final boolean managedBackground;
+
+         ContinuousMainBackend(ConditionAudioAndroidMediaBackendFactory factory,
+-                ConditionAudioContract.Provider provider, MediaPlayer background, Listener listener) {
++                ConditionAudioContract.Provider provider, MediaPlayer background, Listener listener,
++                boolean managedBackground) {
+             this.factory = factory; this.provider = provider; this.background = background; this.listener = listener;
++            this.managedBackground = managedBackground;
+         }
+         @Override public void prepare(boolean looping) {
+             if (looping) throw new IllegalArgumentException("condition audio must not loop");
+@@ -277,6 +302,7 @@ final class ConditionAudioAndroidMediaBackendFactory
+             BreathingSetupAudio.resumeLoop();
+             long position = BreathingSetupAudio.mainPlaybackPositionMs(admittedGeneration, admittedFrame);
+             if (position < 0) throw new IllegalStateException("breathing-main-not-admitted");
++            if (managedBackground) RoundAudioMix.attach(background, true);
+             background.start(); listener.onActualStart(position);
+         }
+         @Override public long currentPlaybackPositionMs() {
+@@ -308,6 +334,7 @@ final class ConditionAudioAndroidMediaBackendFactory
+         @Override public void release() {
+             if (released) { endMain(); return; }
+             released = true;
++            RoundAudioMix.detach(background);
+             try { background.release(); } finally {
+                 try { endMain(); } finally { factory.replaceAfterTerminal(provider); }
+             }
+@@ -321,6 +348,9 @@ final class ConditionAudioAndroidMediaBackendFactory
+         private final MediaPlayer background;
+         private final Listener listener;
+         private final boolean standalone;
++        private final boolean managedBackground;
++        private final long musicStartMs;
++        private boolean musicSection;
+         private boolean released;
+
+         SessionBackend(
+@@ -329,7 +359,9 @@ final class ConditionAudioAndroidMediaBackendFactory
+             MediaPlayer player,
+             MediaPlayer background,
+             Listener listener,
+-            boolean standalone
++            boolean standalone,
++            boolean managedBackground,
++            long musicStartMs
+         ) {
+             this.factory = factory;
+             this.provider = provider;
+@@ -337,20 +369,37 @@ final class ConditionAudioAndroidMediaBackendFactory
+             this.background = background;
+             this.listener = listener;
+             this.standalone = standalone;
++            this.managedBackground = managedBackground;
++            this.musicStartMs = musicStartMs;
++        }
++
++        private boolean hasBackground() { return background != null && (!standalone || managedBackground); }
++
++        private long observePosition() {
++            long position = Math.max(0L, player.getCurrentPosition());
++            boolean music = position >= musicStartMs;
++            if (musicSection != music) {
++                musicSection = music;
++                RoundAudioMix.attach(player, music);
++            }
++            return position;
+         }
+
+         @Override public void prepare(boolean looping) {
+             if (looping) throw new IllegalArgumentException("condition audio must not loop");
+-            if (background != null && !standalone) background.setLooping(true);
++            if (hasBackground()) background.setLooping(true);
+             if (background == null && factory.loopBackground) player.setLooping(true);
+             else player.setLooping(false);
+             listener.onPrepared();
+         }
+
+         @Override public void start() {
+-            if (standalone) BreathingSetupAudio.pauseLoop();
++            if (standalone) BreathingSetupAudio.muteForAuthoredRound(this, true);
+             player.setOnCompletionListener(new MediaPlayer.OnCompletionListener() {
+                 @Override public void onCompletion(MediaPlayer completedPlayer) {
++                    if (hasBackground()) {
++                        try { background.pause(); } catch (IllegalStateException retired) { }
++                    }
+                     listener.onNaturalEnd(Math.max(0L, completedPlayer.getCurrentPosition()));
+                 }
+             });
+@@ -361,8 +410,13 @@ final class ConditionAudioAndroidMediaBackendFactory
+                 }
+             };
+             player.setOnErrorListener(error);
+-            if (background != null && !standalone) {
++            if (background != null) {
++                observePosition();
++                RoundAudioMix.attach(player, musicSection);
++            }
++            if (hasBackground()) {
+                 background.setOnErrorListener(error);
++                if (managedBackground) RoundAudioMix.attach(background, true);
+                 background.start();
+             }
+             player.start();
+@@ -371,26 +425,35 @@ final class ConditionAudioAndroidMediaBackendFactory
+
+         @Override public void stop() {
+             try { player.stop(); }
+-            finally { if (background != null && !standalone) background.stop(); }
++            finally { if (hasBackground()) background.stop(); }
+         }
+
+         @Override public long currentPlaybackPositionMs() {
+-            return background == null ? -1L : Math.max(0L, player.getCurrentPosition());
++            return background == null ? -1L : observePosition();
+         }
+
+         @Override public long pause() {
+             try { player.pause(); }
+-            finally { if (background != null && !standalone) background.pause(); }
++            finally { if (hasBackground()) background.pause(); }
+             return Math.max(0L, player.getCurrentPosition());
+         }
+
+         @Override public void release() {
+             if (released) return;
+             released = true;
++            RoundAudioMix.detach(player);
++            RoundAudioMix.detach(background);
+             try { player.release(); }
+             finally {
+-                if (background != null) background.release();
+-                factory.replaceAfterTerminal(provider);
++                try {
++                    if (background != null) background.release();
++                } finally {
++                    try {
++                        if (standalone) BreathingSetupAudio.muteForAuthoredRound(this, false);
++                    } finally {
++                        factory.replaceAfterTerminal(provider);
++                    }
++                }
+             }
+         }
+     }
+diff --git a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/RoundAudioMix.java b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/RoundAudioMix.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4211b6f0c2bf326cb45029f16ff2ce21b3c934f4
+--- /dev/null
++++ b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/RoundAudioMix.java
+@@ -0,0 +1,91 @@
++package io.github.mesmerprism.rustyquest.native_renderer;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++import android.content.res.AssetFileDescriptor;
++import android.media.MediaPlayer;
++import java.io.IOException;
++import java.util.IdentityHashMap;
++import java.util.Map;
++import org.json.JSONObject;
++
++/** App-owned volume preferences. The system media stream remains under Android control. */
++final class RoundAudioMix {
++    static final String TRACK = "atmungsraum-music/backgroundmusic.mp3";
++    private static final int DEFAULT_MUSIC = 30;
++    private static final int DEFAULT_INSTRUCTIONS = 90;
++    private static final Map<MediaPlayer, Boolean> players = new IdentityHashMap<>();
++    private static SharedPreferences preferences;
++    private static int music = DEFAULT_MUSIC;
++    private static int instructions = DEFAULT_INSTRUCTIONS;
++    private static long revision;
++
++    private RoundAudioMix() { }
++
++    static synchronized void install(Context context) {
++        if (enabled()) return;
++        try (AssetFileDescriptor track = context.getAssets().openFd(TRACK)) {
++            if (track.getLength() <= 0) return;
++        } catch (IOException absent) {
++            return;
++        }
++        preferences = context.getSharedPreferences("atmungsraum-round-audio", Context.MODE_PRIVATE);
++        music = checkedPreference("music", DEFAULT_MUSIC);
++        instructions = checkedPreference("instructions", DEFAULT_INSTRUCTIONS);
++        BreathingSetupAudio.setSpeechGain(instructions / 100f);
++    }
++
++    private static int checkedPreference(String key, int fallback) {
++        Object value = preferences.getAll().get(key);
++        return valid(value) ? (Integer) value : fallback;
++    }
++
++    private static boolean valid(Object value) {
++        return value instanceof Integer && (Integer) value >= 0 && (Integer) value <= 100;
++    }
++
++    static synchronized boolean enabled() { return preferences != null; }
++
++    static synchronized JSONObject status() throws Exception {
++        return new JSONObject().put("v", 1).put("music", music).put("instructions", instructions)
++            .put("revision", revision);
++    }
++
++    static synchronized JSONObject apply(JSONObject request) throws Exception {
++        if (!Integer.valueOf(1).equals(request.opt("v")) || request.length() != 3
++                || !valid(request.opt("music")) || !valid(request.opt("instructions"))) {
++            throw new IllegalArgumentException("closed-round-audio-mix-required");
++        }
++        int nextMusic = request.getInt("music");
++        int nextInstructions = request.getInt("instructions");
++        if (music != nextMusic || instructions != nextInstructions) {
++            if (!preferences.edit().putInt("music", nextMusic).putInt("instructions", nextInstructions).commit()) {
++                throw new IOException("round-audio-mix-not-saved");
++            }
++            music = nextMusic;
++            instructions = nextInstructions;
++            BreathingSetupAudio.setSpeechGain(instructions / 100f);
++            revision++;
++            for (Map.Entry<MediaPlayer, Boolean> entry : players.entrySet()) {
++                try { applyGain(entry.getKey(), entry.getValue()); }
++                catch (IllegalStateException retiring) { }
++            }
++        }
++        return status();
++    }
++
++    static synchronized void attach(MediaPlayer player, boolean isMusic) {
++        if (!enabled()) return;
++        applyGain(player, isMusic);
++        players.put(player, isMusic);
++    }
++
++    static synchronized void detach(MediaPlayer player) { players.remove(player); }
++
++    static synchronized float speechGain() { return enabled() ? instructions / 100f : 1f; }
++
++    private static void applyGain(MediaPlayer player, boolean isMusic) {
++        float gain = isMusic ? music / 100f : speechGain();
++        player.setVolume(gain, gain);
++    }
++}
+diff --git a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioAndroidTracks.java b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioAndroidTracks.java
+index e1b425bf230dac3a332254d934f1d99c6e60ff5e..1669287c07050799723c2f5408c92c7177aecfb2 100644
+--- a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioAndroidTracks.java
++++ b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioAndroidTracks.java
+@@ -66,7 +66,7 @@ final class ScenarioAudioAndroidTracks
+
+     @Override public boolean hasProbeInstruction() {
+         ScenarioAudioPackage selected = catalog;
+-        return selected != null && selected.probeInstructionPath() != null;
++        return selected != null && selected.hasAuthoredProbe();
+     }
+
+     @Override public Runnable playProbeInstruction(Runnable completed, Runnable failed) throws Exception {
+@@ -76,9 +76,14 @@ final class ScenarioAudioAndroidTracks
+         return playPackagedClip(path, completed, failed);
+     }
+
++    @Override public long explorationMusicStartMs() {
++        ScenarioAudioPackage selected = catalog;
++        return selected == null ? Long.MAX_VALUE : selected.explorationMusicStartMs();
++    }
++
+     @Override public boolean hasAuthoredMain() {
+         ScenarioAudioPackage selected = catalog;
+-        return selected != null && selected.mainOutroPath() != null;
++        return selected != null && selected.hasEncodedTrack("haupt-15");
+     }
+
+     @Override public Runnable playMainOutro(Runnable completed, Runnable failed) throws Exception {
+@@ -94,13 +99,13 @@ final class ScenarioAudioAndroidTracks
+             player.setDataSource(input.getFileDescriptor(), input.getStartOffset(), input.getLength());
+             player.setLooping(false);
+             player.setOnPreparedListener(ready -> {
+-                try { ready.start(); }
++                try { RoundAudioMix.attach(ready, false); ready.start(); }
+                 catch (RuntimeException unavailable) { failed.run(); }
+             });
+             player.setOnErrorListener((source, reason, extended) -> { failed.run(); return true; });
+             player.setOnCompletionListener(source -> completed.run());
+             player.prepareAsync();
+-            return player::release;
++            return () -> { RoundAudioMix.detach(player); player.release(); };
+         } catch (Exception unavailable) {
+             player.release();
+             throw unavailable;
+diff --git a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackage.java b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackage.java
+index 491ebee810dfe4851b1adffad1a30971d46b1f19..f1ae3b31ec133d5bfa432c3a577a38ac6d1a76f1 100644
+--- a/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackage.java
++++ b/apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackage.java
+@@ -28,10 +28,12 @@ final class ScenarioAudioPackage {
+     private final AssetSource source;
+     private final Map<String, FileIdentity> files = new HashMap<>();
+     private final Map<String, JSONObject> scenarios = new HashMap<>();
++    private long explorationMusicStartMs = Long.MAX_VALUE;
+     private final Map<String, String> recordingPlans = new HashMap<>();
+     private final Map<String, FileIdentity> encodedTracks = new HashMap<>();
+     private final FileIdentity calibrationInstruction;
+     private String probeInstructionPath;
++    private boolean fullProbe;
+     private String mainOutroPath;
+     private final int sampleRate;
+     private final FileIdentity library;
+@@ -117,6 +119,8 @@ final class ScenarioAudioPackage {
+         return java.util.Collections.unmodifiableList(ids);
+     }
+
++    long explorationMusicStartMs() { return explorationMusicStartMs; }
++
+     String recordingPlan(String scenarioId) {
+         return recordingPlans.get(scenarioId);
+     }
+@@ -127,6 +131,7 @@ final class ScenarioAudioPackage {
+     }
+
+     boolean hasCalibrationInstruction() { return calibrationInstruction != null; }
++    boolean hasAuthoredProbe() { return fullProbe || probeInstructionPath != null; }
+     String probeInstructionPath() { return probeInstructionPath; }
+     String mainOutroPath() { return mainOutroPath; }
+
+@@ -170,7 +175,16 @@ final class ScenarioAudioPackage {
+         if (!plan.getString("audio_assets_base_directory").equals("../../" + cuePrefix) || plan.has("encoded_audio")) {
+             throw new IOException("Unexpected scenario audio format");
+         }
+-        verifySessionClips(scenarioId, plan, frames);
++        boolean fullRound = Boolean.TRUE.equals(plan.opt("full_round"));
++        if (plan.has("full_round") && !fullRound) throw new IOException("Invalid full-round flag");
++        if (fullRound) {
++            if (output != null && "haupt-15".equals(scenarioId)) {
++                throw new IOException("Full main requires its verified encoded track");
++            }
++            verifyFullRound(scenarioId, plan, events, frames);
++        } else {
++            verifySessionClips(scenarioId, plan, frames);
++        }
+         if (events.length() < 1 || events.length() > 1000) {
+             throw new IOException("Invalid scenario audio event count");
+         }
+@@ -202,16 +216,18 @@ final class ScenarioAudioPackage {
+                             !entry.getString("sha256").equals(identity.sha256)) {
+                         throw new IOException("Scenario cue binding differs: " + identity.path);
+                     }
+-                    retainedBytes += identity.bytes;
+-                    if (retainedBytes > MAX_FILE_BYTES) {
+-                        throw new IOException("Scenario cue set exceeds its memory bound");
++                    if (output != null || !hasEncodedTrack(scenarioId)) {
++                        retainedBytes += identity.bytes;
++                        if (retainedBytes > MAX_FILE_BYTES) {
++                            throw new IOException("Scenario cue set exceeds its memory bound");
++                        }
+                     }
+                     cue = decodeCue(verified(identity), duration, entry.getBoolean("placeholder"));
+-                    cues.put(id, cue);
++                    cues.put(id, output == null ? new Cue(null, 0, duration) : cue);
+                 }
+                 if (cue.frames != duration) throw new IOException("Repeated cue length differs");
+             }
+-            segments.add(new Segment(cue, duration));
++            if (output != null) segments.add(new Segment(cue, duration));
+             offset += duration;
+         }
+         if (offset != frames || cues.size() != registry.length()) {
+@@ -228,7 +244,11 @@ final class ScenarioAudioPackage {
+                 JSONObject recordingPlan = new JSONObject().put("scenario_id", scenarioId)
+                     .put("scenario_sha256", planFile.sha256).put("sample_rate", sampleRate)
+                     .put("total_frames", frames).put("phases", phases);
+-                if ("haupt-15".equals(scenarioId) && mainOutroPath != null) recordingPlan.put("authored_main", true);
++                if ("haupt-15".equals(scenarioId) && hasEncodedTrack(scenarioId)) recordingPlan.put("authored_main", true);
++                if (fullRound) {
++                    recordingPlan.put("full_round", true);
++                    if ("probe-5".equals(scenarioId)) fullProbe = true;
++                }
+                 recordingPlans.put(scenarioId, recordingPlan.toString());
+             }
+             return frames;
+@@ -266,6 +286,29 @@ final class ScenarioAudioPackage {
+         FileIdentity track = boundClip(clip, "assets/audio/playground/free-exploration.mp3");
+         verified(track);
+         encodedTracks.put("free-exploration", track);
++        explorationMusicStartMs = Math.round(instructionFrames * 1000d / sampleRate);
++    }
++
++    private void verifyFullRound(String scenarioId, JSONObject plan, JSONArray events, int frames)
++            throws IOException, JSONException {
++        if (sampleRate != 44_100 || plan.has("pre_session_audio") || plan.has("post_session_audio")) {
++            throw new IOException("Full round must use one 44.1 kHz playback timeline");
++        }
++        if ("probe-5".equals(scenarioId)) {
++            JSONObject opening = events.getJSONObject(0);
++            if (frames != 15_232_176 || !"instruction".equals(opening.getString("id"))
++                    || opening.getInt("duration_frames") != 2_002_176 || opening.isNull("asset")
++                    || plan.has("timed_audio")) throw new IOException("Full Probe lacks its recorded opening");
++        } else if ("haupt-15".equals(scenarioId)) {
++            JSONObject closing = events.getJSONObject(events.length() - 1);
++            if (frames != 40_527_900 || !"outro".equals(closing.getString("id"))
++                    || closing.getInt("offset_frames") != 39_690_000 || closing.isNull("asset")) {
++                throw new IOException("Full main lacks its recorded outro");
++            }
++            verifyMainTrack(plan.getJSONObject("timed_audio"), frames);
++        } else {
++            throw new IOException("Unexpected full-round format");
++        }
+     }
+
+     private void verifySessionClips(String scenarioId, JSONObject plan, int totalFrames)
+diff --git a/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudioBackendTest.java b/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudioBackendTest.java
+index 52d1f5cb4aff9d6df369994fe14d4dd0eb0a2f1e..cdb3196c77694957c2b992d90116a402099d2acd 100644
+--- a/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudioBackendTest.java
++++ b/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudioBackendTest.java
+@@ -11,10 +11,11 @@ public final class BreathingSetupAudioBackendTest {
+     public static void main(String[] args) throws Exception {
+         String json = new String(Files.readAllBytes(Paths.get(args[0])), StandardCharsets.UTF_8);
+         final class Player implements BreathingSetupAudio.Player {
+-            int frame; boolean playing, released;
++            int frame; boolean playing, released, muted;
+             public void prepare(byte[] pcm, int rate, int frames) { }
+             public void play() { playing = true; }
+             public void pause() { playing = false; }
++            public void setMuted(boolean value) { muted = value; }
+             public boolean playing() { return playing; }
+             public int head() { return frame; }
+             public void release() { released = true; }
+@@ -119,17 +120,23 @@ public final class BreathingSetupAudioBackendTest {
+                 ConditionAudioRuntime.MediaBackend authored = factory.create(provider, listener(), scenario);
+                 MediaPlayer track = MediaPlayer.players.get(MediaPlayer.players.size() - 1);
+                 authored.prepare(false); authored.start();
+-                check(!player.playing && track.playing && !track.looping && background.starts == 0,
+-                    scenario + " plays only the authored non-looping track");
++                check(player.playing && player.muted && track.playing && !track.looping && background.starts == 0,
++                    scenario + " keeps the setup clock running silently under the authored track");
++                BreathingSetupAudio.muteForInstruction(false);
++                check(player.muted, scenario + " owns its cue mute independently of the instruction player");
++                player.frame += 4410; now[0] += 100000000L; owner.observe();
++                check(bridge.lastPlaying && bridge.lastFrame == player.frame,
++                    scenario + " publishes a real advancing setup clock while the authored track plays");
+                 track.position = 22000;
+                 check(authored.currentPlaybackPositionMs() == 22000 && authored.pause() == 22000 && !track.playing,
+                     scenario + " reports its own media position when paused");
++                check(player.playing && player.muted, scenario + " keeps the recovery clock live while paused");
+                 authored.start();
+-                check(track.playing && !player.playing && background.starts == 0,
+-                    scenario + " resumes without preparation cues or a second music track");
++                check(track.playing && player.playing && player.muted && background.starts == 0,
++                    scenario + " resumes with only the authored track audible");
+                 authored.stop(); authored.release();
+-                check(track.released && background.released && bridge.endRequests == 4,
+-                    scenario + " frees the media without ending a different main round");
++                check(track.released && background.released && !player.muted && bridge.endRequests == 4,
++                    scenario + " releases its mute and media without ending a different main round");
+             }
+
+             authoredMain[0] = false;
+@@ -237,11 +244,13 @@ public final class BreathingSetupAudioBackendTest {
+     private static final class FakeNative implements BreathingSetupAudio.NativeBridge {
+         long mainFrame = 705600, generation = 1, revision = 11; int endRequests, acceptedResets, staleRejects, cancelRequests;
+         String input = "polar-tilt"; JSONObject lastEnd;
++        boolean lastPlaying;
++        long lastFrame;
+         boolean invalidated, statusUnavailable;
+         String nextStatusFailure = "";
+         public String recoveryEffect(String id,long old,long target,String action,long now){return new JSONObject().put("accepted","setup-start".equals(action)).put("effect","setup-start".equals(action)).toString();}
+         public String configure(String j, String h) { return "{\"accepted\":true}"; }
+-        public void observe(long g, long f, long n, boolean p) { generation = g; }
++        public void observe(long g, long f, long n, boolean p) { generation = g; lastFrame = f; lastPlaying = p; }
+         public String status(long n) {
+             String transientFailure = nextStatusFailure; nextStatusFailure = "";
+             if (transientFailure.equals("throws")) throw new IllegalStateException("one-shot unavailable status");
+diff --git a/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackageTest.java b/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackageTest.java
+index d9097c8426d49b43416a840deec9f5fcb19f529e..9b487b8c4a130fe2de20c627a1c69a47cfa696b6 100644
+--- a/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackageTest.java
++++ b/apps/native-renderer-android/tests/java/io/github/mesmerprism/rustyquest/native_renderer/ScenarioAudioPackageTest.java
+@@ -29,14 +29,30 @@ public final class ScenarioAudioPackageTest {
+         String scenario = "free-exploration";
+         String media = "assets/audio/playground/" + scenario + ".mp3";
+         check(catalog.ids().contains(scenario), "authored exploration is discoverable");
+-        check("assets/audio/main-study/de/probe-instructions.wav".equals(catalog.probeInstructionPath()),
+-            "verified authored instruction is discoverable independently of the timed practice");
+         String timedMain = "assets/audio/scenarios/haupt-15/haupt-15.flac";
+-        check(timedMain.equals(catalog.encodedTrackPath("haupt-15"))
+-            && "assets/audio/box-breathing/de/soft-v2/outro.wav".equals(catalog.mainOutroPath()),
+-            "verified main playback has distinct timed and post-session media");
+-        check(new org.json.JSONObject(catalog.recordingPlan("haupt-15")).getBoolean("authored_main"),
+-            "the participant plan binds the timed mix rather than the legacy loop");
++        check(catalog.hasAuthoredProbe(), "verified Probe is discoverable");
++        check(timedMain.equals(catalog.encodedTrackPath("haupt-15")), "verified main uses the encoded track");
++        org.json.JSONObject main = new org.json.JSONObject(catalog.recordingPlan("haupt-15"));
++        org.json.JSONObject probe = new org.json.JSONObject(catalog.recordingPlan("probe-5"));
++        check(main.getBoolean("authored_main"), "the participant plan binds the authored mix");
++        String instruction;
++        String outro;
++        if (main.optBoolean("full_round")) {
++            check(probe.getBoolean("full_round") && probe.getInt("total_frames") == 15_232_176,
++                "Probe binds the opening and five guided minutes");
++            check(main.getInt("total_frames") == 40_527_900 && catalog.mainOutroPath() == null
++                && catalog.probeInstructionPath() == null, "main binds the outro without extra playback");
++            Receipt probeAudio = new Receipt();
++            check(catalog.writeWave("probe-5", probeAudio) == 15_232_176
++                && probeAudio.bytes == 44 + 2 * 15_232_176 && probeAudio.nonzeroPcm, "full Probe WAV");
++            instruction = recordedCue(root, "probe-5", false);
++            outro = recordedCue(root, "haupt-15", true);
++        } else {
++            instruction = catalog.probeInstructionPath();
++            outro = catalog.mainOutroPath();
++            check("assets/audio/main-study/de/probe-instructions.wav".equals(instruction)
++                && "assets/audio/box-breathing/de/soft-v2/outro.wav".equals(outro), "legacy clips remain valid");
++        }
+         try (java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+             check(catalog.writeEncodedTrack(scenario, output) == 19_715_793, "original exploration frame count");
+             check(java.util.Arrays.equals(Files.readAllBytes(root.resolve(media)), output.toByteArray()),
+@@ -48,7 +64,7 @@ public final class ScenarioAudioPackageTest {
+         } catch (IOException expected) { }
+
+         for (String damagedPath : new String[] { media, timedMain, "assets/audio/playground/calibration-prelude.mp3",
+-                "assets/audio/main-study/de/probe-instructions.wav", "assets/audio/box-breathing/de/soft-v2/outro.wav" }) {
++                instruction, outro }) {
+             ScenarioAudioPackage damaged = ScenarioAudioPackage.open(path -> {
+                 if (!path.equals(damagedPath)) return Files.newInputStream(root.resolve(path));
+                 byte[] bytes = Files.readAllBytes(root.resolve(path));
+@@ -63,6 +79,14 @@ public final class ScenarioAudioPackageTest {
+         System.out.println("PASS: authored catalog, exact encoded input and damaged media rejection.");
+     }
+
++    private static String recordedCue(Path root, String scenario, boolean last) throws Exception {
++        org.json.JSONObject plan = new org.json.JSONObject(Files.readString(root.resolve("audio/scenarios/" + scenario + ".json")));
++        org.json.JSONArray events = plan.getJSONArray("events");
++        String id = events.getJSONObject(last ? events.length() - 1 : 0).getString("asset");
++        return "assets/audio/scenarios/" + scenario + "/" + plan.getJSONObject("audio_assets")
++            .getJSONObject(id).getString("file");
++    }
++
+     public static void main(String[] args) throws Exception {
+         Path root = Path.of(args[0]).toAbsolutePath();
+         String catalogHash = args[1];
+@@ -86,7 +110,13 @@ public final class ScenarioAudioPackageTest {
+             long frames = catalog.writeWave(ids[i], output);
+             check(frames == 44100L * seconds[i], "frame length for " + ids[i]);
+             check(output.bytes == 44 + 2 * frames, "WAV byte length for " + ids[i]);
+-            check(!output.nonzeroPcm, "placeholder PCM for " + ids[i]);
++            org.json.JSONObject staged = new org.json.JSONObject(Files.readString(root.resolve("audio/scenarios/" + ids[i] + ".json")));
++            org.json.JSONObject registered = staged.getJSONObject("audio_assets");
++            boolean recorded = false;
++            for (String key : registered.keySet()) {
++                recorded |= !registered.getJSONObject(key).getBoolean("placeholder");
++            }
++            check(output.nonzeroPcm == recorded, "expected recorded or placeholder PCM for " + ids[i]);
+         }
+         try {
+             ScenarioAudioPackage.open(path -> Files.newInputStream(root.resolve(path)), "0".repeat(64));
+@@ -110,6 +140,6 @@ public final class ScenarioAudioPackageTest {
+         } catch (IOException expected) {
+             check(output.bytes == 0, "wrote playback bytes before verifying all inputs");
+         }
+-        System.out.println("PASS: six native WAV renders, exact frames, silent placeholders, catalog and cue integrity.");
++        System.out.println("PASS: six native WAV renders, exact frames, declared PCM status, catalog and cue integrity.");
+     }
+ }
+diff --git a/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/content/res/AssetManager.java b/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/content/res/AssetManager.java
+index 6e134ffb941796e336954c93ffc2583fe07c7a25..ea2e520814e2321347a08846795cf113da6b7357 100644
+--- a/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/content/res/AssetManager.java
++++ b/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/content/res/AssetManager.java
+@@ -1 +1,12 @@
+-package android.content.res; public class AssetManager {public static final int ACCESS_STREAMING=2;public byte[] bytes=new byte[]{1,2,3};public java.io.InputStream open(String p){return new java.io.ByteArrayInputStream(bytes);}public java.io.InputStream open(String p,int m){return open(p);}public AssetFileDescriptor openFd(String p){return new AssetFileDescriptor();}}
+\ No newline at end of file
++package android.content.res;
++
++public class AssetManager {
++    public static final int ACCESS_STREAMING = 2;
++    public byte[] bytes = new byte[]{1, 2, 3};
++
++    public java.io.InputStream open(String path) { return new java.io.ByteArrayInputStream(bytes); }
++    public java.io.InputStream open(String path, int mode) { return open(path); }
++    public AssetFileDescriptor openFd(String path) throws java.io.IOException {
++        return new AssetFileDescriptor();
++    }
++}
+diff --git a/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/media/MediaPlayer.java b/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/media/MediaPlayer.java
+index 23ebf372c58340bfc96f511e8b6d445f391abd02..245d0403ba1060b2de26bfa56b1246ac28e69cf6 100644
+--- a/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/media/MediaPlayer.java
++++ b/apps/native-renderer-android/tests/phase-audio-platform-stubs/android/media/MediaPlayer.java
+@@ -1,7 +1,8 @@
+ package android.media;
+ public class MediaPlayer {
++ public void setVolume(float left, float right) {}
+  public interface OnPreparedListener{void onPrepared(MediaPlayer p);} public interface OnCompletionListener{void onCompletion(MediaPlayer p);}public interface OnErrorListener{boolean onError(MediaPlayer p,int w,int e);}
+  public static final java.util.List<MediaPlayer> players=new java.util.concurrent.CopyOnWriteArrayList<MediaPlayer>();
+  public volatile boolean looping,playing,released,failPause;public volatile int position,starts;private OnPreparedListener prepared;
+  public MediaPlayer(){players.add(this);}public void setDataSource(java.io.FileDescriptor f,long o,long n){}public void setLooping(boolean l){looping=l;}public void prepare(){}public void prepareAsync(){prepared.onPrepared(this);}public void setOnPreparedListener(OnPreparedListener l){prepared=l;}public void setOnCompletionListener(OnCompletionListener l){}public void setOnErrorListener(OnErrorListener l){}public void start(){if(released)throw new IllegalStateException();playing=true;starts++;}public void pause(){if(failPause)throw new IllegalStateException("injected pause failure");playing=false;}public void stop(){playing=false;}public void release(){released=true;playing=false;}public boolean isPlaying(){return playing;}public int getCurrentPosition(){return position;}public void seekTo(int p){position=p;}
+-}
+\ No newline at end of file
++}
+diff --git a/docs/EXPERIMENT_SESSION_CONTROL.md b/docs/EXPERIMENT_SESSION_CONTROL.md
+index 8213c3c20456d704df331ed50e6d689caab55bd6..16bb6c9e0eb13cb148e811d0412fa49b4c6658a5 100644
+--- a/docs/EXPERIMENT_SESSION_CONTROL.md
++++ b/docs/EXPERIMENT_SESSION_CONTROL.md
+@@ -38,6 +38,27 @@ main elapsed time. Continue requires current usable data at receipt and dispatch
+ returning samples do not resume automatically. Actual source/clock retirement
+ still retires invalid models and may require a new preparation/calibration.
+
++During an authored round, the condition player owns elapsed time and audible
++cues. The setup AudioTrack continues at zero output gain through playback and
++session pauses so the active calibration can assess fresh Polar input for
++Continue. The condition player releases its mute at teardown. A terminal
++setup park clears the old mute before preparing the next track.
++From a durably recorded authored Start until finalization, a reconnect can
++retain the fit only when the physical Polar and setup composition match.
++The sensor clock and live breath evidence still have to warm up again before
++Continue becomes available.
++
++Personal Polar calibration distinguishes an unresolved fit axis from a fitted
++motion span below or above the usable range. For the two span failures the
++authenticated setup status reports the measured span and both limits in
++millionths of the normalized gravity projection. The bounds are shared by
++Volume and State and still control fit admission.
++
++The live radius chart uses the verified authored phase offsets with fresh
++condition-player position reports. It projects the normalized target between
++reports for up to 1.25 seconds. Spoken, unguided and paused sections have no
++new target. A resume requires a new playback-position report.
++
+ The continuous backend binds its original audio generation and reserved frame.
+ On failure it latches bounded, immutable `last_main_fault` at the failing
+ observation (including a closed read-failure reason) before releasing resources.
+@@ -57,8 +78,10 @@ After the shared main reaches its audio-frame boundary and the writer confirms
+ a durable completed recording, the native runtime issues `shared-main-completed`
+ for that session generation. Android stops the matching condition audio owner
+ and waits for its stopped state before submitting the next preparation. The
+-authored main retires its condition audio owner through the existing `main-outro`
+-receipt, which still schedules the separate outro. The shared PCM owner parks
++authored main with a separate outro retires its condition audio owner through
++the `main-outro` receipt, which also schedules that outro. Other authored
++rounds issue `authored-round-completed` after the writer confirms completion
++and use the same generation-scoped audio retirement. The shared PCM owner parks
+ through its own lifecycle. Cleanup uses the original PCM generation and admitted
+ frame, so a replaced calibration is protected.
+
+diff --git a/docs/META_PLATFORM_UPDATE.md b/docs/META_PLATFORM_UPDATE.md
+index 950daa753679ee0d0f46831ef4fa13899c651d66..2589bde45886dec0fc6c20a4cbeff797f22c99c1 100644
+--- a/docs/META_PLATFORM_UPDATE.md
++++ b/docs/META_PLATFORM_UPDATE.md
+@@ -119,7 +119,10 @@ same-ID replay cannot replace that receipt or run the effect again.
+ Optional authored narration reserves the updater before its decoder starts. For
+ the main outro the reservation starts at the natural end of the main track,
+ before the writer saves. An ordinary or automatic check waits for decoder
+-release. An accepted explicit preparation end retires the calibration instruction
++release. A full authored round that includes its outro releases the unused
++separate-outro reservation on the matching durable completion receipt. The next
++update check still requires the parked native owner and completed writer.
++An accepted explicit preparation end retires the calibration instruction
+ and any pending or playing outro. The service reports `narration-park-pending`
+ while waiting for release. A decoder release failure retries on the main
+ thread while retaining the reservation. A stale, busy or repeated request
+diff --git a/fixtures/native-app-features/ui/breath-composition-panel/ui.breath_composition_control_panel.feature.json b/fixtures/native-app-features/ui/breath-composition-panel/ui.breath_composition_control_panel.feature.json
+index 3db59d58fa3f10dc613020a6ccb25cf54a74fb27..0be1cccc07d65abe0da74407c8b96aebcdf5a3e6 100644
+--- a/fixtures/native-app-features/ui/breath-composition-panel/ui.breath_composition_control_panel.feature.json
++++ b/fixtures/native-app-features/ui/breath-composition-panel/ui.breath_composition_control_panel.feature.json
+@@ -112,6 +112,7 @@
+         "dependencies": [],
+         "source_files": [
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java",
++          "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/RoundAudioMix.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioContract.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioRuntime.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathingSetupAudio.java",
+diff --git a/fixtures/native-app-features/ui/experiment-session-owner/ui.experiment_session_owner.feature.json b/fixtures/native-app-features/ui/experiment-session-owner/ui.experiment_session_owner.feature.json
+index 67e14f7192e5c905f4cb6b564b064fb70f6dce49..787de23d3ecfcc61ed9191953eb52c6feb770809 100644
+--- a/fixtures/native-app-features/ui/experiment-session-owner/ui.experiment_session_owner.feature.json
++++ b/fixtures/native-app-features/ui/experiment-session-owner/ui.experiment_session_owner.feature.json
+@@ -98,6 +98,7 @@
+         "dependencies": [],
+         "source_files": [
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioAndroidMediaBackendFactory.java",
++          "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/RoundAudioMix.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioContract.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/ConditionAudioRuntime.java",
+           "apps/native-renderer-android/panel-modules/condition-audio/src/main/java/io/github/mesmerprism/rustyquest/native_renderer/BreathPhaseAudioEngine.java",
+diff --git a/tools/Build-NativeRendererAndroid.ps1 b/tools/Build-NativeRendererAndroid.ps1
+index 34de879de57aea9ee312142271dd410355633523..343b34c2895f359a32b103fe7ca337d077f56cbc 100644
+--- a/tools/Build-NativeRendererAndroid.ps1
++++ b/tools/Build-NativeRendererAndroid.ps1
+@@ -1598,7 +1598,8 @@ $polarBleStopHooks
+             long sessionGeneration, long receiptRevision, String event) {
+         boolean mainOutro = "main-outro".equals(event);
+         if (mainOutro && receiptRevision > 0L) scheduleMainOutro(sessionGeneration);
+-        boolean mainCompleted = mainOutro || "shared-main-completed".equals(event);
++        boolean roundCompleted = mainOutro || "shared-main-completed".equals(event)
++            || "authored-round-completed".equals(event);
+         ConditionAudioRuntime runtime;
+         String operationId;
+         synchronized (PRESENTATION_LOCK) {
+@@ -1611,8 +1612,14 @@ $polarBleStopHooks
+             }
+             appliedAudioControlGeneration = sessionGeneration;
+             appliedAudioControlRevision = receiptRevision;
++            // The full authored track already played its outro. Its durable
++            // completion retires the unused reservation for a separate clip.
++            if ("authored-round-completed".equals(event)
++                    && sessionGeneration == mainOutroEligibleGeneration) {
++                cancelMainOutro();
++            }
+             if ("armed".equals(event)) return;
+-            if (!mainCompleted && !audioPrepared) {
++            if (!roundCompleted && !audioPrepared) {
+                 publishConditionAudioControlFailure(
+                     sessionGeneration, receiptRevision, "audio-not-prepared");
+                 return;
+@@ -1620,7 +1627,7 @@ $polarBleStopHooks
+             runtime = conditionAudioRuntime;
+             operationId = "controller-" + event + "-" + sessionGeneration + "-" + receiptRevision;
+         }
+-        if (mainCompleted) {
++        if (roundCompleted) {
+             requestConditionAudioRestartStop(sessionGeneration, operationId);
+             return;
+         }
+diff --git a/tools/checks/Test-BreathingSetupAudioHost.ps1 b/tools/checks/Test-BreathingSetupAudioHost.ps1
+index 52e696991f9875ae1fd1d23af876d2e4d9310f95..685101998aeb6d441aabac9d7d1329071d178bd6 100644
+--- a/tools/checks/Test-BreathingSetupAudioHost.ps1
++++ b/tools/checks/Test-BreathingSetupAudioHost.ps1
+@@ -17,7 +17,7 @@ $stubs = Join-Path $repo 'apps/native-renderer-android/tests/phase-audio-platfor
+ $sources = @(
+     'BreathingSetupAudio.java', 'BreathingSetupAudioContract.java',
+     'ConditionAudioContract.java', 'ConditionAudioRuntime.java',
+-    'ConditionAudioAndroidMediaBackendFactory.java'
++    'ConditionAudioAndroidMediaBackendFactory.java', 'RoundAudioMix.java'
+ ) | ForEach-Object { Join-Path $production $_ }
+ $groups = @('BreathingSetupAudioContractTest', 'BreathingSetupAudioOwnerTest', 'BreathingSetupAudioBackendTest', 'BreathingSetupAudioNativeTest')
+ $sources += $groups | ForEach-Object { Join-Path $tests "$_.java" }
+diff --git a/tools/checks/Test-NativeRendererConditionAudio.ps1 b/tools/checks/Test-NativeRendererConditionAudio.ps1
+index eaec65e7959b23d6c590b03f52b35baae5aa433c..0877b2d8ae39ad12b920d4293c73013b79487c93 100644
+--- a/tools/checks/Test-NativeRendererConditionAudio.ps1
++++ b/tools/checks/Test-NativeRendererConditionAudio.ps1
+@@ -99,10 +99,21 @@ final class BreathingSetupAudio {
+     static void cancelFailedMain(long generation, long frame) { throw new AssertionError(); }
+     static void resumeLoop() { throw new AssertionError(); }
+     static void pauseLoop() { throw new AssertionError(); }
++    static void muteForAuthoredRound(Object token, boolean muted) { throw new AssertionError(); }
+     static void endMain(long generation, long frame) { throw new AssertionError(); }
+ }
+ '@ | Set-Content -LiteralPath $unselectedAudio -Encoding utf8NoBOM
+-    $platformSources += @($contract,$runtime,$androidFactory,$phaseEngine,$unselectedAudio,
++    $unselectedMix = Join-Path $output 'RoundAudioMix.java'
++    @'
++package io.github.mesmerprism.rustyquest.native_renderer;
++final class RoundAudioMix {
++    static final String TRACK = "atmungsraum-music/backgroundmusic.mp3";
++    static boolean enabled() { return false; }
++    static void attach(android.media.MediaPlayer player, boolean music) { }
++    static void detach(android.media.MediaPlayer player) { }
++}
++'@ | Set-Content -LiteralPath $unselectedMix -Encoding utf8NoBOM
++    $platformSources += @($contract,$runtime,$androidFactory,$phaseEngine,$unselectedAudio,$unselectedMix,
+         (Join-Path $javaRoot 'BreathPhaseAudioAndroidOwner.java'),
+         (Join-Path $testRoot 'BreathPhaseAudioAndroidOwnerTest.java'))
+     $platformOutput=Join-Path $output 'platform-controls';[IO.Directory]::CreateDirectory($platformOutput)|Out-Null
+diff --git a/tools/checks/test_experiment_gateway_breathing_boundary.py b/tools/checks/test_experiment_gateway_breathing_boundary.py
+index 703560d72067d4b0d0657d1fad2de8e103c2cb30..8a0480efe824231e3d9c7e6f3ab82dbcc449e623 100644
+--- a/tools/checks/test_experiment_gateway_breathing_boundary.py
++++ b/tools/checks/test_experiment_gateway_breathing_boundary.py
+@@ -67,7 +67,7 @@ final class GatewayBreathingBoundaryTest {
+  long deferredMainAudioGeneration;
+  CalibrationInstruction calibrationInstruction;
+  ProbeInstruction probeInstruction;
+- boolean calibrationSelected,probePackaged=true,polarReady=true;Runnable narrationCompleted,narrationFailed;int narrationStarts,narrationReleases;
++ boolean calibrationSelected,probePackaged=true,polarReady=true,fullProbe;Runnable narrationCompleted,narrationFailed;int narrationStarts,narrationReleases;
+  boolean authoredMain; int outroRetirements;
+  int dispatches,dispatchAttempts,rejectedUpdates;boolean failDispatch;String phase="ARMED",scenario="";
+  ExperimentSessionCommandJournal journal=new ExperimentSessionCommandJournal();
+@@ -91,6 +91,7 @@ final class GatewayBreathingBoundaryTest {
+   }
+   public boolean hasCalibrationInstruction(){return calibrationSelected;}
+   public boolean hasProbeInstruction(){return probePackaged;}
++  public String recordingPlan(String scenario){return new JSONObject().put("full_round",fullProbe).toString();}
+   public boolean hasAuthoredMain(){return authoredMain;}
+   public void retireMainOutro(){outroRetirements++;if(NativeRendererMetaUpdate.failOutro)throw new IllegalStateException("release deferred");}
+   public Runnable playProbeInstruction(Runnable completed,Runnable failed) {
+@@ -107,6 +108,7 @@ final class GatewayBreathingBoundaryTest {
+   boolean hasCalibrationInstruction() throws Exception;
+   Runnable playCalibrationInstruction(Runnable completed,Runnable failed) throws Exception;
+   boolean hasProbeInstruction();
++  String recordingPlan(String scenario);
+   boolean hasAuthoredMain(); void retireMainOutro();
+   Runnable playProbeInstruction(Runnable completed,Runnable failed) throws Exception;
+  }
+@@ -251,6 +253,13 @@ final class GatewayBreathingBoundaryTest {
+   h.probePackaged=true;
+   check(h.ownerExchange("participant-arm",arm).getString("state").equals("confirmed")&&h.dispatches==1,
+     "verified guided probe arms through the existing participant plan");
++  h=fresh();h.scenario="probe-5";h.fullProbe=true;
++  check(h.start().getString("state").equals("confirmed")&&h.dispatches==1&&h.narrationStarts==0,
++    "full Probe dispatches once to the recorder-owned player");
++  check(h.start().getString("state").equals("confirmed")&&h.dispatches==1,"full Probe retry preserves the original dispatch");
++  h=fresh();h.scenario="probe-5";h.fullProbe=true;h.polarReady=false;
++  check(h.start().getString("state").equals("rejected")&&h.dispatches==0&&h.narrationStarts==0,
++    "full Probe cannot play without fresh Polar input");
+   h=fresh();h.scenario="probe-5";
+   check(h.start().getString("state").equals("pending")&&h.dispatches==0&&BreathingSetupAudio.muted,
+     "probe remains armed during narration");
+diff --git a/tools/checks/test_experiment_shared_main_audio_closeout.py b/tools/checks/test_experiment_shared_main_audio_closeout.py
+index f090c5ba0909bbfd4b3ee511729613bf88c8beda..3debe25a42facf26c5235f87eb22f9fe58df3e04 100644
+--- a/tools/checks/test_experiment_shared_main_audio_closeout.py
++++ b/tools/checks/test_experiment_shared_main_audio_closeout.py
+@@ -18,10 +18,14 @@ final class SharedMainAudioCloseoutHarness {
+     private static long pendingAudioGeneration, appliedAudioControlGeneration, appliedAudioControlRevision;
+     private static String pendingAudioCondition = "", pendingAudioScenario = "", pendingAudioPrepareOperation = "";
+     private static boolean terminalIntentAdmitted, audioImmersiveAdmitted, audioPrepared;
+-    private static int outros;
++    private static long mainOutroEligibleGeneration;
++    private static int outros, unusedOutroReservationsReleased;
+     private static final ConditionAudioRuntime conditionAudioRuntime = new ConditionAudioRuntime();
+     private static final BreathPhaseAudioAndroidOwner breathPhaseAudioOwner = null;
+-    private static void cancelMainOutro() {}
++    private static void cancelMainOutro() {
++        if (mainOutroEligibleGeneration != 0) unusedOutroReservationsReleased++;
++        mainOutroEligibleGeneration = 0;
++    }
+     private static void scheduleMainOutro(long generation) { outros++; }
+     private static List<String> conditionAudioScenarios() { return Arrays.asList("haupt-15"); }
+     private static void publishConditionAudioControlFailure(long generation, long revision, String reason) {
+@@ -61,6 +65,23 @@ final class SharedMainAudioCloseoutHarness {
+         check(outros == 1 && audio.stops == 2, "authored completion schedules its outro and retires its condition owner");
+         audio.phase = Phase.STOPPED;
+         check(startConditionAudio(3, "arm-3", "condition-a", "haupt-15"), "authored owner also permits the next arm");
++        audio.phase = Phase.SILENT_AFTER_NATURAL_END;
++        audioPrepared = true;
++        mainOutroEligibleGeneration = 3; // NATURAL_END held the updater before the writer saved.
++        applyConditionAudioControlReceipt(2, 6, "authored-round-completed");
++        applyConditionAudioControlReceipt(3, 0, "authored-round-completed");
++        check(audio.stops == 2 && mainOutroEligibleGeneration == 3,
++            "stale or invalid completion cannot release the current reservation");
++        applyConditionAudioControlReceipt(3, 1, "authored-round-completed");
++        check(audio.stops == 3 && audio.phase == Phase.STOPPING && outros == 1,
++            "full authored round retires its exact audio owner after saving");
++        check(mainOutroEligibleGeneration == 0 && unusedOutroReservationsReleased == 1,
++            "full authored round releases the unused separate outro reservation at durable completion");
++        applyConditionAudioControlReceipt(3, 1, "authored-round-completed");
++        check(unusedOutroReservationsReleased == 1 && audio.stops == 3,
++            "duplicate completion does not retire audio again");
++        audio.phase = Phase.STOPPED;
++        check(startConditionAudio(4, "arm-4", "condition-a", "haupt-15"), "full authored round permits the next arm");
+         System.out.println("SharedMainAudioCloseoutHarness PASS");
+     }
+ }
+diff --git a/tools/checks/test_polar_acquisition_callbacks.py b/tools/checks/test_polar_acquisition_callbacks.py
+index 70ea3dbe52a5c3835b70d9c64cc558f3dc0cce6c..7f69cfcde7b17d75dc4a50bd9b49445410187ea7 100644
+--- a/tools/checks/test_polar_acquisition_callbacks.py
++++ b/tools/checks/test_polar_acquisition_callbacks.py
+@@ -46,7 +46,7 @@ class AcquisitionCallbackTest {
+  final PolarLiveHealth liveHealth=new PolarLiveHealth();String connectedDeviceInstanceId="sensor";
+  final PolarAcquisitionDiagnostics diagnostics=new PolarAcquisitionDiagnostics();
+  BluetoothGatt gatt=new BluetoothGatt(); boolean connected=true,closing;
+- long activeSetupSourceToken=41,publishedToken,publishedConnection;
++ long activeSetupSourceToken=41,publishedToken,publishedConnection,sampleToken,sampleConnection;
+  long autoConnectionGeneration=1,automaticConnectionUpdatedAtUnixMs,automaticConnectionEvidenceGeneration;
+  long malformedFrames,heartRateEvents,latestBpm,rrIntervals,controlEvents,accFrames,accSamples,lastAccFrameReceiptNs,ecgFrames,ecgSamples,lastEcgFrameReceiptNs;
+  int activeAccSampleRateHz=200,activeEcgSampleRateHz=200,accSubmits,ecgSubmits,hrSubmits,rrSubmits,frames,appends,controls;
+@@ -80,8 +80,8 @@ class AcquisitionCallbackTest {
+  void nativeSubmitPolarHeartRateMeasurement(long t,int bpm){commit();hrSubmits++;}
+  void nativeSubmitPolarRrMeasurement(long t,float rr){commit();rrSubmits++;}
+  void nativeSubmitPolarPmdFrame(int m,long s,long h,long t,int rate,int n,long d,long token,long connection){commit();frames++;publishedToken=token;publishedConnection=connection;}
+- void nativeSubmitPolarAccMeasurement(long h,long s,long r,long f,int i,int n,long j,int x,int y,int z){commit();accSubmits++;if(failSubmit)throw new IllegalStateException("JNI sink failure");}
+- void nativeSubmitPolarEcgMeasurement(long h,long s,long r,long f,int i,int n,long j,int v){commit();ecgSubmits++;}
++ void nativeSubmitPolarAccMeasurement(long h,long s,long r,long f,int i,int n,long j,long connection,long token,int x,int y,int z){commit();sampleConnection=connection;sampleToken=token;accSubmits++;if(failSubmit)throw new IllegalStateException("JNI sink failure");}
++ void nativeSubmitPolarEcgMeasurement(long h,long s,long r,long f,int i,int n,long j,long connection,long token,int v){commit();sampleConnection=connection;sampleToken=token;ecgSubmits++;}
+  static void check(boolean yes,String reason){if(!yes)throw new AssertionError(reason);}
+  public static void main(String[] args) {
+   PolarSetupConnectionIdentity witness=new PolarSetupConnectionIdentity();
+@@ -110,6 +110,7 @@ class AcquisitionCallbackTest {
+    owner.dispatchCharacteristic(owner.gatt,new BluetoothGattCharacteristic(kind==2?HEART_RATE_MEASUREMENT:kind==3?PMD_CONTROL_POINT:PMD_DATA),new byte[]{(byte)(kind==0?2:0)});
+    check(owner.allCommitsLocked,"acquisition commit must hold the same lock as retirement/replacement");
+    check(owner.appends==1&&owner.malformedFrames==0,"current callback must record exactly once");
++   if(kind<=1)check(owner.sampleConnection==owner.autoConnectionGeneration&&owner.sampleToken==owner.activeSetupSourceToken, "current ACC and ECG samples carry their recording transport identity");
+    if(kind==0){check(owner.accSubmits==1&&owner.frames==1&&owner.accFrames==1,"current ACC lost");
+     check(owner.publishedToken==owner.activeSetupSourceToken&&owner.publishedConnection==owner.autoConnectionGeneration,"exact current ACC owner publishes the private transport witness inside its lock");
+     Map<String,Object> d=owner.diagnostics.snapshot(System.nanoTime());
+diff --git a/tools/checks/test_polar_recovery_callbacks.py b/tools/checks/test_polar_recovery_callbacks.py
+index abcbe7084ed26a90dc108f49df0a7d45f5c0b587..47e31b0028f024fffc52ff2f9640dc011319eb90 100644
+--- a/tools/checks/test_polar_recovery_callbacks.py
++++ b/tools/checks/test_polar_recovery_callbacks.py
+@@ -35,14 +35,18 @@ bodies = [block(text, marker) for marker in markers]
+ runtime_text = runtime.read_text(encoding='utf-8-sig')
+ support = '\n'.join(block(runtime_text, marker) for marker in
+                     ['final class PolarRecoveryIntent', 'final class PolarAutoConnectionPolicy','final class PolarStartupCoordinator'])
++support += '\n' + block(panel.read_text(encoding='utf-8-sig'), 'final class PolarSetupConnectionIdentity')
+ fixture = r'''
+ package io.github.mesmerprism.rustyquest.native_renderer;
+ import java.util.*;
+ import org.json.JSONObject;
+ final class BluetoothGatt {
+  static final int GATT_SUCCESS=0, CONNECTION_PRIORITY_HIGH=1;
++ final BluetoothDevice device=new BluetoothDevice();
++ BluetoothDevice getDevice(){return device;}
+  void requestConnectionPriority(int value) {} void discoverServices() {}
+ }
++final class BluetoothDevice { String getAddress(){return "12:34:56:78:9A:BC";} }
+ final class BluetoothProfile { static final int STATE_CONNECTED=2, STATE_DISCONNECTED=0; }
+ final class SystemClock { static long elapsedRealtime(){ return 100; } }
+ final class Looper { static final Looper MAIN=new Looper();static Looper myLooper(){return MAIN;}static Looper getMainLooper(){return MAIN;} }
+@@ -56,6 +60,10 @@ public final class PolarRecoveryCallbacksHost {
+  static final long AUTO_CONNECTION_RETRY_DELAY_MS=2000, AUTO_CONNECTION_CYCLE_DELAY_MS=10000, AUTO_CONNECTION_TIMEOUT_MS=15000;
+  final Object connectionIdentityLock=new Object();
+  BluetoothGatt gatt;
++ final PolarSetupConnectionIdentity setupConnectionIdentity=new PolarSetupConnectionIdentity();
++ long activeSetupSourceToken;
++ String pendingSetupAddress="12:34:56:78:9A:BC";
++ String safeAddress(BluetoothDevice device){return device.getAddress();}
+  String connectedLabel="none", connectedDeviceInstanceId="none", pendingConnectionLabel="H10", pendingConnectionDeviceInstanceId="sensor-A";
+  final PolarRecoveryIntent recoveryIntent=new PolarRecoveryIntent();
+  final PolarStartupCoordinator requiredStreams=new PolarStartupCoordinator();long requiredConnectionAtNs;

@@ -1,5 +1,36 @@
 # Atmungsraum Quest 2 APKs
 
+## Developer 47 authored round continuity — 2026-12-03
+
+Apply [developer47-authored-round-continuity.patch](../developer47-authored-round-continuity.patch)
+to Developer 41 source `c3d2df89b644189efcf08279783e01d97a83f819`.
+The resulting tree is `856df56dd6884d6ee7c0b037efec1e5a5a223552`
+from source `0b49ebbb23672bacc36116d81f142fdb7cc41a9c`, based upstream on
+`99352620fd79ec5cdcee71b47c2ba4056241af16`. Patch SHA-256
+`3ed6a8a335a1ea617da7db313cae69867ddd07111a3da3ff26bfbfab26355444`.
+
+The qualified build uses website inputs `5ecdbeefb53b017b7044d81d5ead1b3054d42272`,
+the existing private visual profile and boot helper, SDK 207.0 and the
+assembly switches `-Developer -WebRtc -MetaPlatformUpdate -MetaUpdateHelper -MainStudyAudio`.
+The authored Hauptstudie includes its 19-second outro. Its completed writer
+releases the reservation for a separate outro so the next automatic update
+cycle can open. This build also includes the retained Polar fit on reconnect,
+signed radius cues and specific calibration failures for small spans, large
+spans and fits without a clear axis.
+
+Signed `0.2.42-dev` / 47 is 169,545,035 bytes, SHA-256
+`2ed39baab9b9513cb3809e7485f2438104bf2a41a15aec341dde104b5dbbdc73`.
+The v3 signer SHA-256 is
+`372324e933ce701b9e71ff1a24239aeba8589231fa54e298c424e1f1a2cf570e`.
+The lab Quest verified the installed bytes over Wi-Fi ADB. The paired Pixel
+started a bias-off Polar Volume Hauptstudie, observed its natural completion
+at 15:19 and saw the next update check pass automatically. A fresh Volume fit
+and a new Probe recording started in the same process.
+
+Meta build `1523186590880352` is active for Quest 2 on the private Developer
+channel. The basic malware and detailed security scans passed. The PWA
+advertises code 47 with minimum version code 27.
+
 ## Developer 41 participant plan binding
 
 Apply [calibration-participant-binding.patch](../calibration-participant-binding.patch)
