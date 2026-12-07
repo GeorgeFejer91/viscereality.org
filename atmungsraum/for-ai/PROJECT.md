@@ -14,7 +14,17 @@
 - [x] Confirm Developer 47 active on Meta for Quest 2 as build
   `1523186590880352`, with both security scans passed. The lab hardware
   evidence used the signed APK installed over Wi-Fi ADB.
-- [ ] Confirm the exact Pages deployment and the paired Pixel refresh.
+- [x] Verify the live Developer 47 PWA at `04016193808e1dd161e7c8875ffa50af4040734d`.
+  [Pages run 47106761150](https://github.com/GeorgeFejer91/viscereality.org/actions/runs/47106761150)
+  succeeded. Ten public files matched Git byte for byte, including the entry,
+  calibration modules, Quest release policy and published source patch.
+  Local Node checks passed 364 tests with 19 native-fixture skips. The six
+  scenario pairs and the remote project context check passed.
+- [ ] Refresh the paired Pixel at its next idle window. Confirm that the
+  standalone app loads `20261203-developer47` with its existing Quest pairing
+  and displays the calibration feedback when reported by Developer 47.
+  The lab Pixel had no reachable RustDesk MCP or ADB session during the
+  2026-12-07 sync.
 
 ### Speech loudness mastering — 2026-11-20
 
